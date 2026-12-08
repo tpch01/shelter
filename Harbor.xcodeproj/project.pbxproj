@@ -1,0 +1,867 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0D5F5A5C2F700E1900A1B2C3 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 0D5F5A5B2F700E1900A1B2C3 /* Sparkle */; };
+		0D9000102FB0000000A1B2C3 /* HarborSafariExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 0D9000012FB0000000A1B2C3 /* HarborSafariExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		0D4700072F90000000A1B2C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0DA35C4C2F6338930095E98E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 0DA35C532F6338930095E98E;
+			remoteInfo = Harbor;
+		};
+		0D8000072FA0000000A1B2C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0DA35C4C2F6338930095E98E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 0DA35C532F6338930095E98E;
+			remoteInfo = Harbor;
+		};
+		0D9000072FB0000000A1B2C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0DA35C4C2F6338930095E98E /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 0D9000062FB0000000A1B2C3;
+			remoteInfo = HarborSafariExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		0D9000112FB0000000A1B2C3 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				0D9000102FB0000000A1B2C3 /* HarborSafariExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0D4700012F90000000A1B2C3 /* HarborTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HarborTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		0D8000012FA0000000A1B2C3 /* HarborUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HarborUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		0D80000C2FA0000000A1B2C3 /* HarborUIOffline.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = HarborUIOffline.xctestplan; sourceTree = "<group>"; };
+		0D80000D2FA0000000A1B2C3 /* HarborUISystem.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = HarborUISystem.xctestplan; sourceTree = "<group>"; };
+		0D80000E2FA0000000A1B2C3 /* HarborUILiveCanary.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = HarborUILiveCanary.xctestplan; sourceTree = "<group>"; };
+		0DA35C542F6338930095E98E /* Harbor.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Harbor.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0D9000012FB0000000A1B2C3 /* HarborSafariExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = HarborSafariExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		0D7E9A7A2F7170E900A1B2C3 /* Exceptions for "Harbor" folder in "Harbor" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 0DA35C532F6338930095E98E /* Harbor */;
+		};
+		0D90000C2FB0000000A1B2C3 /* Exceptions for "HarborSafariExtension" folder in "HarborSafariExtension" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 0D9000062FB0000000A1B2C3 /* HarborSafariExtension */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		0D4700022F90000000A1B2C3 /* HarborTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = HarborTests;
+			sourceTree = "<group>";
+		};
+		0D8000022FA0000000A1B2C3 /* HarborUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = HarborUITests;
+			sourceTree = "<group>";
+		};
+		0DA35C562F6338930095E98E /* Harbor */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				0D7E9A7A2F7170E900A1B2C3 /* Exceptions for "Harbor" folder in "Harbor" target */,
+			);
+			path = Harbor;
+			sourceTree = "<group>";
+		};
+		0D9000022FB0000000A1B2C3 /* HarborSafariExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				0D90000C2FB0000000A1B2C3 /* Exceptions for "HarborSafariExtension" folder in "HarborSafariExtension" target */,
+			);
+			path = HarborSafariExtension;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0D4700032F90000000A1B2C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0D8000032FA0000000A1B2C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0DA35C512F6338930095E98E /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0D5F5A5C2F700E1900A1B2C3 /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0D9000032FB0000000A1B2C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0DA35C4B2F6338930095E98E = {
+			isa = PBXGroup;
+			children = (
+				0DA35C562F6338930095E98E /* Harbor */,
+				0D9000022FB0000000A1B2C3 /* HarborSafariExtension */,
+				0D4700022F90000000A1B2C3 /* HarborTests */,
+				0D8000022FA0000000A1B2C3 /* HarborUITests */,
+				0D80000C2FA0000000A1B2C3 /* HarborUIOffline.xctestplan */,
+				0D80000D2FA0000000A1B2C3 /* HarborUISystem.xctestplan */,
+				0D80000E2FA0000000A1B2C3 /* HarborUILiveCanary.xctestplan */,
+				0DA35C552F6338930095E98E /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		0DA35C552F6338930095E98E /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				0DA35C542F6338930095E98E /* Harbor.app */,
+				0D4700012F90000000A1B2C3 /* HarborTests.xctest */,
+				0D8000012FA0000000A1B2C3 /* HarborUITests.xctest */,
+				0D9000012FB0000000A1B2C3 /* HarborSafariExtension.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0D4700062F90000000A1B2C3 /* HarborTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0D47000B2F90000000A1B2C3 /* Build configuration list for PBXNativeTarget "HarborTests" */;
+			buildPhases = (
+				0D4700052F90000000A1B2C3 /* Sources */,
+				0D4700032F90000000A1B2C3 /* Frameworks */,
+				0D4700042F90000000A1B2C3 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0D4700082F90000000A1B2C3 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				0D4700022F90000000A1B2C3 /* HarborTests */,
+			);
+			name = HarborTests;
+			packageProductDependencies = (
+			);
+			productName = HarborTests;
+			productReference = 0D4700012F90000000A1B2C3 /* HarborTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		0D8000062FA0000000A1B2C3 /* HarborUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0D80000B2FA0000000A1B2C3 /* Build configuration list for PBXNativeTarget "HarborUITests" */;
+			buildPhases = (
+				0D8000052FA0000000A1B2C3 /* Sources */,
+				0D8000032FA0000000A1B2C3 /* Frameworks */,
+				0D8000042FA0000000A1B2C3 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0D8000082FA0000000A1B2C3 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				0D8000022FA0000000A1B2C3 /* HarborUITests */,
+			);
+			name = HarborUITests;
+			packageProductDependencies = (
+			);
+			productName = HarborUITests;
+			productReference = 0D8000012FA0000000A1B2C3 /* HarborUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		0D9000062FB0000000A1B2C3 /* HarborSafariExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0D90000B2FB0000000A1B2C3 /* Build configuration list for PBXNativeTarget "HarborSafariExtension" */;
+			buildPhases = (
+				0D9000052FB0000000A1B2C3 /* Sources */,
+				0D9000032FB0000000A1B2C3 /* Frameworks */,
+				0D9000042FB0000000A1B2C3 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				0D9000022FB0000000A1B2C3 /* HarborSafariExtension */,
+			);
+			name = HarborSafariExtension;
+			packageProductDependencies = (
+			);
+			productName = HarborSafariExtension;
+			productReference = 0D9000012FB0000000A1B2C3 /* HarborSafariExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		0DA35C532F6338930095E98E /* Harbor */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0DA35C5F2F6338940095E98E /* Build configuration list for PBXNativeTarget "Harbor" */;
+			buildPhases = (
+				0DA35C502F6338930095E98E /* Sources */,
+				0DA35C512F6338930095E98E /* Frameworks */,
+				0DA35C522F6338930095E98E /* Resources */,
+				0D9000112FB0000000A1B2C3 /* Embed Foundation Extensions */,
+				0DFA3D392F6F7A79006B52A1 /* Copy Vendored Runtimes */,
+				0D190F562F6365560036F3C2 /* Sign Embedded Runtimes */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0D9000082FB0000000A1B2C3 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				0DA35C562F6338930095E98E /* Harbor */,
+			);
+			name = Harbor;
+			packageProductDependencies = (
+				0D5F5A5B2F700E1900A1B2C3 /* Sparkle */,
+			);
+			productName = Harbor;
+			productReference = 0DA35C542F6338930095E98E /* Harbor.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		0DA35C4C2F6338930095E98E /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2630;
+				LastUpgradeCheck = 2650;
+				TargetAttributes = {
+					0D4700062F90000000A1B2C3 = {
+						CreatedOnToolsVersion = 26.3;
+						TestTargetID = 0DA35C532F6338930095E98E;
+					};
+					0D8000062FA0000000A1B2C3 = {
+						CreatedOnToolsVersion = 26.6;
+						TestTargetID = 0DA35C532F6338930095E98E;
+					};
+					0DA35C532F6338930095E98E = {
+						CreatedOnToolsVersion = 26.3;
+					};
+					0D9000062FB0000000A1B2C3 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+				};
+			};
+			buildConfigurationList = 0DA35C4F2F6338930095E98E /* Build configuration list for PBXProject "Harbor" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				it,
+				Base,
+				es,
+				"zh-Hans",
+				ru,
+			);
+			mainGroup = 0DA35C4B2F6338930095E98E;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				0D5F5A5A2F700E1900A1B2C3 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 0DA35C552F6338930095E98E /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				0DA35C532F6338930095E98E /* Harbor */,
+				0D4700062F90000000A1B2C3 /* HarborTests */,
+				0D8000062FA0000000A1B2C3 /* HarborUITests */,
+				0D9000062FB0000000A1B2C3 /* HarborSafariExtension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		0D4700042F90000000A1B2C3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0D8000042FA0000000A1B2C3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0DA35C522F6338930095E98E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0D9000042FB0000000A1B2C3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		0D190F562F6365560036F3C2 /* Sign Embedded Runtimes */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign Embedded Runtimes";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -euo pipefail\n\nAPP_PATH=\"${TARGET_BUILD_DIR}/${WRAPPER_NAME}\"\nRESOURCES_DIR=\"${APP_PATH}/Contents/Resources\"\nSIGN_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:-}\"\n\nif [ -z \"$SIGN_IDENTITY\" ]; then\n  echo \"Skipping embedded runtime signing because no expanded code signing identity is available.\"\n  exit 0\nfi\n\nsign_runtime() {\n  local runtime_name=\"$1\"\n  shift\n\n  for architecture in arm64 x86_64; do\n    local runtime_dir=\"${RESOURCES_DIR}/${runtime_name}/${architecture}\"\n\n    if [ ! -d \"$runtime_dir\" ]; then\n      echo \"${runtime_name} ${architecture} not found at $runtime_dir\"\n      continue\n    fi\n\n    echo \"Signing ${runtime_name} ${architecture} with identity: $SIGN_IDENTITY\"\n\n    if [ -d \"$runtime_dir/lib\" ]; then\n      find \"$runtime_dir/lib\" -type f \\( -name \"*.dylib\" \\) | while read -r file; do\n        echo \"Signing dylib: $file\"\n        /bin/sh \"${PROJECT_DIR}/Scripts/sign-with-timestamp.sh\" --force --sign \"$SIGN_IDENTITY\" --options runtime \"$file\"\n      done\n    fi\n\n    for executable_name in \"$@\"; do\n      local executable=\"$runtime_dir/bin/$executable_name\"\n      if [ -f \"$executable\" ]; then\n        echo \"Signing executable: $executable\"\n        /bin/sh \"${PROJECT_DIR}/Scripts/sign-with-timestamp.sh\" --force --sign \"$SIGN_IDENTITY\" --options runtime \"$executable\"\n      fi\n    done\n  done\n}\n\nsign_runtime \"TorrentRuntime\" \"aria2-next\"\nsign_runtime \"VPNRuntime\" \"harbor-vpn\" \"harbor-openvpn\"\n# Keep the PyInstaller payload universal and retain the release signing entitlement.\n/bin/sh \"${PROJECT_DIR}/Scripts/sign-with-timestamp.sh\" --force --sign \"$SIGN_IDENTITY\" --options runtime --entitlements \"${PROJECT_DIR}/Scripts/yt-dlp.entitlements\" \"${RESOURCES_DIR}/MediaRuntime/bin/yt-dlp\"\nsign_runtime \"MediaRuntime\" \"deno\" \"ffmpeg\" \"ffprobe\"\n";
+		};
+		0DFA3D392F6F7A79006B52A1 /* Copy Vendored Runtimes */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/Vendor/TorrentRuntime",
+				"$(PROJECT_DIR)/Vendor/MediaRuntime",
+				"$(PROJECT_DIR)/Vendor/VPNRuntime",
+			);
+			name = "Copy Vendored Runtimes";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TorrentRuntime/README.md",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/MediaRuntime/README.md",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/VPNRuntime/README.md",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/bin/sh \"${PROJECT_DIR}/Scripts/copy-vendored-runtimes.sh\"\n/bin/sh \"${PROJECT_DIR}/Scripts/build-cli.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		0D4700052F90000000A1B2C3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0D8000052FA0000000A1B2C3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0DA35C502F6338930095E98E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0D9000052FB0000000A1B2C3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		0D4700082F90000000A1B2C3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 0DA35C532F6338930095E98E /* Harbor */;
+			targetProxy = 0D4700072F90000000A1B2C3 /* PBXContainerItemProxy */;
+		};
+		0D8000082FA0000000A1B2C3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 0DA35C532F6338930095E98E /* Harbor */;
+			targetProxy = 0D8000072FA0000000A1B2C3 /* PBXContainerItemProxy */;
+		};
+		0D9000082FB0000000A1B2C3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 0D9000062FB0000000A1B2C3 /* HarborSafariExtension */;
+			targetProxy = 0D9000072FB0000000A1B2C3 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0D4700092F90000000A1B2C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.HarborTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Harbor.app/Contents/MacOS/Harbor";
+			};
+			name = Debug;
+		};
+		0D47000A2F90000000A1B2C3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.HarborTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Harbor.app/Contents/MacOS/Harbor";
+			};
+			name = Release;
+		};
+		0D8000092FA0000000A1B2C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.HarborUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_TARGET_NAME = Harbor;
+			};
+			name = Debug;
+		};
+		0D80000A2FA0000000A1B2C3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.HarborUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TEST_TARGET_NAME = Harbor;
+			};
+			name = Release;
+		};
+		0DA35C5D2F6338940095E98E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = 2837P98423;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.2;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		0DA35C5E2F6338940095E98E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = 2837P98423;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.2;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		0DA35C602F6338940095E98E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = Harbor;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 49;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Harbor/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Harbor;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				MARKETING_VERSION = 1.10.0;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.harbor;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				SPARKLE_PUBLIC_ED_KEY = "6B2dM/esMJEb1bN5cC1sOTWJhyf5IGbzykuXlwI2Ef8=";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		0DA35C612F6338940095E98E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = Harbor;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 49;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Harbor/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Harbor;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				MARKETING_VERSION = 1.10.0;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.harbor;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				SPARKLE_PUBLIC_ED_KEY = "6B2dM/esMJEb1bN5cC1sOTWJhyf5IGbzykuXlwI2Ef8=";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		0D9000092FB0000000A1B2C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = HarborSafariExtension/HarborSafariExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 49;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = HarborSafariExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Harbor;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				MARKETING_VERSION = 1.10.0;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.harbor.SafariExtension;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		0D90000A2FB0000000A1B2C3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = HarborSafariExtension/HarborSafariExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 49;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = HarborSafariExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Harbor;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				MARKETING_VERSION = 1.10.0;
+				PRODUCT_BUNDLE_IDENTIFIER = co.hapy.harbor.SafariExtension;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0D47000B2F90000000A1B2C3 /* Build configuration list for PBXNativeTarget "HarborTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0D4700092F90000000A1B2C3 /* Debug */,
+				0D47000A2F90000000A1B2C3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0D80000B2FA0000000A1B2C3 /* Build configuration list for PBXNativeTarget "HarborUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0D8000092FA0000000A1B2C3 /* Debug */,
+				0D80000A2FA0000000A1B2C3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0DA35C4F2F6338930095E98E /* Build configuration list for PBXProject "Harbor" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0DA35C5D2F6338940095E98E /* Debug */,
+				0DA35C5E2F6338940095E98E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0DA35C5F2F6338940095E98E /* Build configuration list for PBXNativeTarget "Harbor" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0DA35C602F6338940095E98E /* Debug */,
+				0DA35C612F6338940095E98E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0D90000B2FB0000000A1B2C3 /* Build configuration list for PBXNativeTarget "HarborSafariExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0D9000092FB0000000A1B2C3 /* Debug */,
+				0D90000A2FB0000000A1B2C3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		0D5F5A5A2F700E1900A1B2C3 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.9.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		0D5F5A5B2F700E1900A1B2C3 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0D5F5A5A2F700E1900A1B2C3 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 0DA35C4C2F6338930095E98E /* Project object */;
+}

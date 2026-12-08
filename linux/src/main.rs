@@ -1,0 +1,183 @@
+use adw::prelude::*;
+use gtk::glib;
+use std::io::{Read, Write};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const APP_ID: &str = "co.hapy.Harbor.Linux";
+
+fn main() -> glib::ExitCode {
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_activate(build_ui);
+    app.run()
+}
+
+fn build_ui(app: &adw::Application) {
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let empty = adw::StatusPage::builder()
+        .icon_name("folder-download-symbolic")
+        .title("No Downloads")
+        .description("Add a link to start a download.")
+        .build();
+    let stack = gtk::Stack::new();
+    stack.add_named(&empty, Some("empty"));
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(&list)
+        .vexpand(true)
+        .build();
+    stack.add_named(&scroll, Some("downloads"));
+    stack.set_visible_child_name("empty");
+
+    let add = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Add Download")
+        .build();
+    let header = adw::HeaderBar::new();
+    header.pack_start(&add);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.append(&header);
+    content.append(&stack);
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Harbor")
+        .default_width(900)
+        .default_height(600)
+        .content(&content)
+        .build();
+
+    add.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        list,
+        #[weak]
+        stack,
+        move |_| {
+            let dialog = gtk::Dialog::builder()
+                .title("Add Download")
+                .transient_for(&window)
+                .modal(true)
+                .build();
+            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+            dialog.add_button("Download", gtk::ResponseType::Accept);
+            let entry = gtk::Entry::builder()
+                .placeholder_text("https://example.com/file.zip")
+                .activates_default(true)
+                .build();
+            entry.set_margin_top(18);
+            entry.set_margin_bottom(18);
+            entry.set_margin_start(18);
+            entry.set_margin_end(18);
+            dialog.content_area().append(&entry);
+            dialog.set_default_response(gtk::ResponseType::Accept);
+            dialog.connect_response(glib::clone!(
+                #[weak]
+                list,
+                #[weak]
+                stack,
+                move |dialog, response| {
+                    if response == gtk::ResponseType::Accept {
+                        let text = entry.text().to_string();
+                        match url::Url::parse(&text) {
+                            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                                start_download(url, &list);
+                                stack.set_visible_child_name("downloads");
+                            }
+                            _ => {
+                                entry.add_css_class("error");
+                                entry.set_tooltip_text(Some("Enter a valid HTTP or HTTPS URL"));
+                                return;
+                            }
+                        }
+                    }
+                    dialog.close();
+                }
+            ));
+            dialog.present();
+        }
+    ));
+    window.present();
+}
+
+enum Update {
+    Progress(u64, Option<u64>),
+    Finished(Result<String, String>),
+}
+
+fn start_download(url: url::Url, list: &gtk::ListBox) {
+    let row = adw::ActionRow::builder()
+        .title(url.as_str())
+        .subtitle("Starting…")
+        .build();
+    let progress = gtk::ProgressBar::builder()
+        .width_request(180)
+        .valign(gtk::Align::Center)
+        .build();
+    row.add_suffix(&progress);
+    list.append(&row);
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = download(&url, &sender).map_err(|error| error.to_string());
+        let _ = sender.send(Update::Finished(result));
+    });
+    glib::timeout_add_local(Duration::from_millis(200), move || {
+        while let Ok(update) = receiver.try_recv() {
+            match update {
+                Update::Progress(bytes, total) => {
+                    row.set_subtitle(&format!("{:.1} MB", bytes as f64 / 1_000_000.0));
+                    if let Some(total) = total.filter(|total| *total > 0) {
+                        progress.set_fraction((bytes as f64 / total as f64).min(1.0));
+                    } else {
+                        progress.pulse();
+                    }
+                }
+                Update::Finished(result) => {
+                    match result {
+                        Ok(path) => {
+                            progress.set_fraction(1.0);
+                            row.set_subtitle(&format!("Saved to {path}"));
+                        }
+                        Err(error) => row.set_subtitle(&format!("Failed: {error}")),
+                    }
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+fn download(
+    url: &url::Url,
+    sender: &mpsc::Sender<Update>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let name = url
+        .path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or("The URL must end in a filename")?;
+    let directory = glib::user_special_dir(glib::UserDirectory::Download)
+        .ok_or("Downloads folder is unavailable")?;
+    let path = directory.join(name);
+    let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
+    let total = response.content_length();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        let count = response.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        file.write_all(&buffer[..count])?;
+        bytes += count as u64;
+        let _ = sender.send(Update::Progress(bytes, total));
+    }
+    Ok(path.display().to_string())
+}
