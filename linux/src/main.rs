@@ -524,7 +524,7 @@ fn download(
     cancelled: &AtomicBool,
     paused: &(Mutex<bool>, Condvar),
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
+    let mut response = request_with_retry(url, cancelled)?;
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         return Err("Unexpected partial response for a new download".into());
     }
@@ -570,6 +570,33 @@ fn download(
         }
     }
     Ok(path.display().to_string())
+}
+
+fn request_with_retry(
+    url: &url::Url,
+    cancelled: &AtomicBool,
+) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()?;
+    for attempt in 0..3 {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
+        match client.get(url.clone()).send() {
+            Ok(response)
+                if attempt < 2
+                    && (response.status().is_server_error()
+                        || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS) => {}
+            Ok(response) => return Ok(response.error_for_status()?),
+            Err(error) if attempt == 2 || !(error.is_connect() || error.is_timeout()) => {
+                return Err(error.into())
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+    }
+    unreachable!("the last request returns a result")
 }
 
 fn download_name(url: &url::Url, disposition: Option<&str>) -> Result<String, &'static str> {
@@ -714,6 +741,27 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn retries_temporary_server_errors_before_writing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response in [
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request);
+                stream.write_all(response).unwrap();
+            }
+        });
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let response = request_with_retry(&url, &AtomicBool::new(false)).unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
     }
 
     #[test]
