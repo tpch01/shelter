@@ -122,12 +122,6 @@ impl Library {
 
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-        let title = gtk::Label::builder()
-            .label("Todas las descargas")
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["title", "heading"])
-            .build();
-        header.pack_start(&title);
 
         let rates = gtk::Label::builder()
             .label("↓ 0 KB/s     ↑ 0 KB/s")
@@ -153,26 +147,18 @@ impl Library {
             .valign(gtk::Align::Center)
             .build();
         accessible_label(&traffic, "Modo de tráfico");
-        let search = gtk::SearchEntry::builder()
-            .placeholder_text("Buscar descargas")
-            .width_chars(17)
-            .hexpand(true)
-            .valign(gtk::Align::Center)
-            .build();
-        accessible_label(&search, "Buscar descargas");
 
         let controls = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .column_spacing(8)
             .row_spacing(6)
             .min_children_per_line(1)
-            .max_children_per_line(4)
+            .max_children_per_line(3)
             .build();
         controls.insert(&rates, -1);
         controls.insert(&row_actions, -1);
         controls.insert(&traffic, -1);
-        controls.insert(&search, -1);
-        for index in 0..4 {
+        for index in 0..3 {
             if let Some(child) = controls.child_at_index(index) {
                 child.set_focusable(false);
             }
@@ -199,10 +185,26 @@ impl Library {
             .show_end_title_buttons(false)
             .css_classes(["flat"])
             .build();
-        let sidebar_search = icon_button("edit-find-symbolic", "Buscar descargas");
-        sidebar_search.add_css_class("flat");
-        sidebar_search.set_action_name(Some("win.search-downloads"));
+        let sidebar_search = gtk::ToggleButton::builder()
+            .icon_name("edit-find-symbolic")
+            .tooltip_text("Buscar descargas")
+            .css_classes(["flat"])
+            .build();
+        accessible_label(&sidebar_search, "Buscar descargas");
         sidebar_header.pack_start(&sidebar_search);
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Buscar descargas")
+            .width_chars(14)
+            .hexpand(true)
+            .build();
+        accessible_label(&search, "Buscar descargas");
+        let search_bar = gtk::SearchBar::builder().child(&search).build();
+        search_bar.connect_entry(&search);
+        search_bar
+            .bind_property("search-mode-enabled", &sidebar_search, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
 
         let navigation = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
@@ -258,7 +260,9 @@ impl Library {
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.add_css_class("sidebar");
         sidebar.set_width_request(200);
+        sidebar.set_hexpand(false);
         sidebar.append(&sidebar_header);
+        sidebar.append(&search_bar);
         sidebar.append(&sidebar_scroll);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         sidebar.append(&sidebar_tools);
@@ -278,7 +282,7 @@ impl Library {
             .build();
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
-            1050.0,
+            780.0,
             adw::LengthUnit::Sp,
         ));
         narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
@@ -341,12 +345,9 @@ impl Library {
         navigation.connect_row_activated(glib::clone!(
             #[weak]
             list,
-            #[weak]
-            title,
             move |_, row| {
-                if let Some((filter, name, _)) = Filter::PAGES.get(row.index() as usize) {
+                if let Some((filter, _, _)) = Filter::PAGES.get(row.index() as usize) {
                     selected.set(*filter);
-                    title.set_text(name);
                     list.invalidate_filter();
                 }
             }
@@ -367,8 +368,11 @@ impl Library {
             &["<Primary>f"],
             glib::clone!(
                 #[weak]
+                search_bar,
+                #[weak]
                 search,
                 move || {
+                    search_bar.set_search_mode(true);
                     search.grab_focus();
                 }
             ),
