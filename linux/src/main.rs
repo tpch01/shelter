@@ -225,6 +225,14 @@ fn build_ui(app: &adw::Application) {
             entry.set_margin_start(18);
             entry.set_margin_end(18);
             dialog.content_area().append(&entry);
+            let validation = gtk::Label::new(None);
+            validation.add_css_class("error");
+            validation.set_margin_start(18);
+            validation.set_margin_end(18);
+            validation.set_margin_bottom(12);
+            validation.set_xalign(0.0);
+            validation.set_wrap(true);
+            dialog.content_area().append(&validation);
             dialog.set_default_response(gtk::ResponseType::Accept);
             dialog.connect_response(glib::clone!(
                 #[weak]
@@ -273,7 +281,7 @@ fn build_ui(app: &adw::Application) {
                             }
                             _ => {
                                 entry.add_css_class("error");
-                                entry.set_tooltip_text(Some("Enter a valid HTTP or HTTPS URL"));
+                                validation.set_text("Enter a valid HTTP or HTTPS URL.");
                                 return;
                             }
                         }
