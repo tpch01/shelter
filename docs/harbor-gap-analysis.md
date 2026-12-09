@@ -4,23 +4,24 @@ Comparación de la copia de Harbor incluida en este repositorio con el prototipo
 
 ## 1. Descargas directas
 
-Shelter intenta descargar URLs HTTP(S), permite elegir carpeta y muestra progreso. La pausa actual depende de que la conexión permanezca abierta.
+Implementado en `feature/direct-download-engine` y verificado con pruebas
+automatizadas en macOS. Quedan por validar la interacción gráfica en Fedora y
+el funcionamiento con el servicio público de MediaFire.
 
-- Recuperar descargas tras cerrar la aplicación, reiniciar o perder conexión.
-- Reanudar mediante rangos HTTP cuando sea seguro, verificando que el recurso remoto no haya cambiado.
-- Conservar el estado y los archivos parciales de forma segura durante pausas, fallos y reinicios.
-- Reintentar errores temporales automáticamente y permitir reintentos manuales.
-- Diferenciar errores de red, HTTP, espacio, permisos y archivos incompletos.
-- Gestionar nombres sugeridos por el servidor, redirecciones y URLs sin nombre de archivo.
-- Resolver conflictos con archivos existentes mediante una elección clara sin sobrescribirlos silenciosamente.
-- Separar archivos temporales de los terminados y publicar los resultados de forma segura.
-- Admitir varias conexiones por descarga cuando el servidor soporte rangos.
-- Admitir cabeceras HTTP personalizadas.
-- Resolver los casos especiales de enlaces de MediaFire que admite Harbor.
+- [x] Recuperar registros de descargas interrumpidas y permitir reanudarlas o reintentarlas.
+- [x] Reanudar por rangos HTTP comprobando la URL final, el ETag fuerte, el rango y su longitud.
+- [x] Guardar el estado y los bytes confirmados en archivos parciales separados del destino final.
+- [x] Reintentar errores transitorios y ofrecer reintentos manuales.
+- [x] Distinguir errores de red, HTTP, espacio, permisos y respuestas incompletas.
+- [x] Usar el nombre del servidor, el de la URL después de redirecciones o un nombre genérico.
+- [x] Resolver conflictos con **Keep Both** y publicar el archivo de forma atómica sin sobrescribir.
+- [x] Usar dos conexiones de forma opcional cuando el servidor y el tamaño lo permiten.
+- [x] Admitir cabeceras HTTP personalizadas sin guardar sus valores en el registro de recuperación.
+- [x] Resolver archivos y carpetas públicas de MediaFire.
 
 ## 2. Cola, historial y operaciones
 
-- Guardar la cola completa con origen, destino, estado, progreso y datos de recuperación; el historial actual no recupera transferencias activas.
+- Ampliar los registros recuperables del motor directo a una cola unificada con todos los tipos de descarga y sus estados.
 - Limitar descargas simultáneas y mantener las restantes en espera.
 - Elegir si las descargas nuevas empiezan inmediatamente o pausadas.
 - Pausar, reanudar, cancelar y reintentar varias descargas; pausar y reanudar todas.
