@@ -4,6 +4,7 @@ use gtk::glib;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -310,6 +311,7 @@ impl Queue {
         entry.cancel.connect_clicked(move |_| {
             if let (Some(queue), Some(entry)) = (weak_queue.upgrade(), weak_entry.upgrade()) {
                 queue.cancel(&entry);
+                queue.pump();
             }
         });
         list.append(&entry.row);
@@ -513,7 +515,6 @@ impl Queue {
                 job.failure = Some(failure.clone());
                 if self.save_job(entry, job) {
                     self.display(entry, Status::Cancelled, &failure.status());
-                    self.pump();
                 }
             }
             Status::Active | Status::Pausing => {
@@ -529,17 +530,33 @@ impl Queue {
     }
 
     fn resume(self: &Rc<Self>, entry: &Rc<Entry>) {
-        if !entry.status.get().can_start() {
-            return;
+        self.resume_many(VecDeque::from([entry.clone()]));
+    }
+
+    fn resume_many(self: &Rc<Self>, mut entries: VecDeque<Rc<Entry>>) {
+        while let Some(entry) = entries.pop_front() {
+            if !entry.status.get().can_start() {
+                continue;
+            }
+            let job = entry.job.borrow();
+            let conflict = job.failure.as_ref().is_some_and(|failure| failure.conflict);
+            let needs_headers = job.needs_headers && entry.headers.borrow().is_none();
+            drop(job);
+            if conflict || needs_headers {
+                self.resume_prompt(entry, conflict, needs_headers, entries);
+                return;
+            }
+            self.schedule(&entry, None, false);
         }
-        let job = entry.job.borrow();
-        let conflict = job.failure.as_ref().is_some_and(|failure| failure.conflict);
-        let needs_headers = job.needs_headers && entry.headers.borrow().is_none();
-        drop(job);
-        if !conflict && !needs_headers {
-            self.schedule(entry, None, false);
-            return;
-        }
+    }
+
+    fn resume_prompt(
+        self: &Rc<Self>,
+        entry: Rc<Entry>,
+        conflict: bool,
+        needs_headers: bool,
+        rest: VecDeque<Rc<Entry>>,
+    ) {
         let Some(window) = self.parent() else {
             return;
         };
@@ -581,7 +598,7 @@ impl Queue {
         validation.add_css_class("error");
         content.append(&validation);
         let queue = self.clone();
-        let entry = entry.clone();
+        let rest = RefCell::new(rest);
         dialog.connect_response(move |dialog, response| {
             if response == gtk::ResponseType::Accept {
                 let parsed = if needs_headers {
@@ -608,6 +625,9 @@ impl Queue {
                 queue.schedule(&entry, parsed, conflict);
             }
             dialog.close();
+            let queue = queue.clone();
+            let rest = std::mem::take(&mut *rest.borrow_mut());
+            glib::idle_add_local_once(move || queue.resume_many(rest));
         });
         dialog.present();
     }
@@ -628,6 +648,98 @@ impl Queue {
             }
             self.display(entry, Status::Waiting, "Waiting in queue");
             self.pump();
+        }
+    }
+
+    pub fn actions(self: &Rc<Self>) -> gtk::MenuButton {
+        let menu = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Download actions")
+            .build();
+        let popover = gtk::Popover::new();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        content.set_margin_top(6);
+        content.set_margin_bottom(6);
+        content.set_margin_start(6);
+        content.set_margin_end(6);
+        let actions = [
+            ("Pause Selected", BatchAction::Pause, false),
+            ("Resume Selected", BatchAction::Resume, false),
+            ("Cancel Selected", BatchAction::Cancel, false),
+            ("Retry Selected", BatchAction::Retry, false),
+            ("Pause All", BatchAction::Pause, true),
+            ("Resume All", BatchAction::Resume, true),
+        ];
+        let mut items = Vec::new();
+        for (index, (label, action, all)) in actions.into_iter().enumerate() {
+            if index == 4 {
+                content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            let button = gtk::Button::with_label(label);
+            button.add_css_class("flat");
+            button.set_halign(gtk::Align::Fill);
+            let queue = Rc::downgrade(self);
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                popover,
+                move |_| {
+                    popover.popdown();
+                    if let Some(queue) = queue.upgrade() {
+                        queue.apply(action, all);
+                    }
+                }
+            ));
+            items.push((button.clone(), action, all));
+            content.append(&button);
+        }
+        let queue = Rc::downgrade(self);
+        popover.connect_map(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                for (button, action, all) in &items {
+                    button.set_sensitive(!queue.targets(*action, *all).is_empty());
+                }
+            }
+        });
+        popover.set_child(Some(&content));
+        menu.set_popover(Some(&popover));
+        menu
+    }
+
+    fn targets(&self, action: BatchAction, all: bool) -> VecDeque<Rc<Entry>> {
+        let selected = self
+            .list
+            .upgrade()
+            .map(|list| list.selected_rows())
+            .unwrap_or_default();
+        self.entries
+            .borrow()
+            .iter()
+            .filter(|entry| {
+                (all || selected
+                    .iter()
+                    .any(|row| row == entry.row.upcast_ref::<gtk::ListBoxRow>()))
+                    && action.applies(entry.status.get())
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn apply(self: &Rc<Self>, action: BatchAction, all: bool) {
+        let targets = self.targets(action, all);
+        match action {
+            BatchAction::Pause => {
+                for entry in targets {
+                    self.pause(&entry);
+                }
+            }
+            BatchAction::Cancel => {
+                // Mark all selected waiting jobs before starting any other transfers.
+                for entry in targets {
+                    self.cancel(&entry);
+                }
+                self.pump();
+            }
+            BatchAction::Resume | BatchAction::Retry => self.resume_many(targets),
         }
     }
 
@@ -699,6 +811,28 @@ impl Queue {
             }
         ));
         dialog.present();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BatchAction {
+    Pause,
+    Resume,
+    Cancel,
+    Retry,
+}
+
+impl BatchAction {
+    fn applies(self, status: Status) -> bool {
+        match self {
+            Self::Pause => matches!(status, Status::Waiting | Status::Active),
+            Self::Resume => status == Status::Paused,
+            Self::Cancel => matches!(
+                status,
+                Status::Waiting | Status::Active | Status::Paused | Status::Pausing
+            ),
+            Self::Retry => matches!(status, Status::Failed | Status::Cancelled),
+        }
     }
 }
 

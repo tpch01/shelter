@@ -26,7 +26,7 @@ fn build_ui(app: &adw::Application) {
         return;
     }
     let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
+        .selection_mode(gtk::SelectionMode::Multiple)
         .css_classes(["boxed-list"])
         .build();
     let empty = adw::StatusPage::builder()
@@ -192,6 +192,7 @@ fn build_ui(app: &adw::Application) {
     ));
     let queue = queue::Queue::new(&list, &stack);
     queue.restore(&completed_ids);
+    header.pack_end(&queue.actions());
     let preferences = gtk::Button::builder()
         .icon_name("emblem-system-symbolic")
         .tooltip_text("Download preferences")
