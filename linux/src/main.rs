@@ -42,8 +42,30 @@ fn build_ui(app: &adw::Application) {
         .build();
     let header = adw::HeaderBar::new();
     header.pack_start(&add);
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search downloads")
+        .hexpand(true)
+        .build();
+    search.set_margin_start(12);
+    search.set_margin_end(12);
+    search.set_margin_top(12);
+    search.set_margin_bottom(12);
+    let search_filter = search.clone();
+    list.set_filter_func(move |row| {
+        let query = search_filter.text().to_lowercase();
+        row.downcast_ref::<adw::ActionRow>()
+            .is_some_and(|item| item.title().to_lowercase().contains(&query))
+    });
+    search.connect_search_changed(glib::clone!(
+        #[weak]
+        list,
+        move |_| {
+            list.invalidate_filter();
+        }
+    ));
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
+    content.append(&search);
     content.append(&stack);
     let window = adw::ApplicationWindow::builder()
         .application(app)
