@@ -124,6 +124,7 @@ struct Entry {
     keep_both: Cell<bool>,
     status: Cell<Status>,
     worker: RefCell<Option<Worker>>,
+    pending_removal: Cell<Option<bool>>,
 }
 
 impl Entry {
@@ -310,7 +311,7 @@ impl Queue {
         row.add_suffix(&primary);
         row.add_suffix(&cancel);
         let status = status_for(&job, headers.is_some());
-        let message = match status {
+        let mut message = match status {
             Status::Waiting => "Waiting in queue".into(),
             Status::Paused if job.needs_headers && headers.is_none() => {
                 "Paused · request headers required".into()
@@ -322,6 +323,17 @@ impl Queue {
             Status::Cancelled | Status::Failed => job.failure.as_ref().unwrap().status(),
             _ => unreachable!("only persisted states are restored"),
         };
+        if let Some((bytes, total)) = job.progress() {
+            let downloaded = bytes as f64 / 1_000_000.0;
+            let amount = match total {
+                Some(total) => format!(
+                    "{downloaded:.1} of {:.1} MB saved",
+                    total as f64 / 1_000_000.0
+                ),
+                None => format!("{downloaded:.1} MB saved"),
+            };
+            message.push_str(&format!(" · {amount}"));
+        }
         let entry = Rc::new(Entry {
             row,
             progress,
@@ -332,6 +344,7 @@ impl Queue {
             keep_both: Cell::new(false),
             status: Cell::new(status),
             worker: RefCell::default(),
+            pending_removal: Cell::new(None),
         });
         entry.display(status, &message);
         let weak_queue = Rc::downgrade(self);
@@ -447,7 +460,17 @@ impl Queue {
                     Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         entry.worker.borrow_mut().take();
-                        queue.display(&entry, Status::Paused, "Paused · download process stopped");
+                        let removed = entry
+                            .pending_removal
+                            .take()
+                            .is_some_and(|trash_data| queue.remove_transfer(&entry, trash_data));
+                        if !removed {
+                            queue.display(
+                                &entry,
+                                Status::Paused,
+                                "Paused · download process stopped",
+                            );
+                        }
                         queue.pump();
                         return glib::ControlFlow::Break;
                     }
@@ -459,6 +482,12 @@ impl Queue {
     fn finish(self: &Rc<Self>, entry: &Rc<Entry>, job: direct::Job, finish: Finished) {
         entry.worker.borrow_mut().take();
         *entry.job.borrow_mut() = job;
+        if let Some(trash_data) = entry.pending_removal.take() {
+            if self.remove_transfer(entry, trash_data) {
+                self.pump();
+                return;
+            }
+        }
         match finish {
             Finished::Paused => self.display(entry, Status::Paused, "Paused"),
             Finished::Failed(error) => {
@@ -496,6 +525,7 @@ impl Queue {
                     name: entry.row.title().to_string(),
                     status: format!("Saved to {}", path.display()),
                     recipe: Some(job.recipe()),
+                    owned_file: job.completed_file(&path),
                     path: Some(path),
                 };
                 let history_store = history::HistoryStore::new(history::default_path());
@@ -574,21 +604,79 @@ impl Queue {
     }
 
     fn remove_history(&self, row: &adw::ActionRow) {
-        let entry = self
+        let selected = self
             .history
             .borrow()
             .iter()
-            .find(|item| &item.row == row)
-            .map(|item| item.entry.clone());
-        if let Some(entry) = entry {
-            match history::HistoryStore::new(history::default_path()).remove(&entry) {
-                Ok(()) => {
-                    self.history.borrow_mut().retain(|item| &item.row != row);
-                    self.remove_row(row);
+            .filter(|item| &item.row == row)
+            .cloned()
+            .collect();
+        self.remove_history_entries(selected, false);
+    }
+
+    fn remove_history_entries(&self, items: Vec<HistoryRow>, trash_data: bool) {
+        let items = items
+            .into_iter()
+            .filter(|item| {
+                if trash_data {
+                    let Some(file) = &item.entry.owned_file else {
+                        return false;
+                    };
+                    if let Err(error) = file.trash() {
+                        self.error("Could not move a downloaded file to Trash", &error);
+                        return false;
+                    }
                 }
-                Err(error) => self.error("Could not remove the history entry", &error),
+                true
+            })
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            return;
+        }
+        let records = items
+            .iter()
+            .map(|item| item.entry.clone())
+            .collect::<Vec<_>>();
+        match history::HistoryStore::new(history::default_path()).remove_entries(&records) {
+            Ok(()) => {
+                self.history
+                    .borrow_mut()
+                    .retain(|candidate| !items.iter().any(|item| item.row == candidate.row));
+                for item in items {
+                    self.remove_row(&item.row);
+                }
+            }
+            Err(error) => self.error("Could not remove download history entries", &error),
+        }
+    }
+
+    fn remove_transfer(&self, entry: &Rc<Entry>, trash_data: bool) -> bool {
+        match entry.job.borrow().remove(&direct::store_path(), trash_data) {
+            Ok(()) => {
+                self.entries
+                    .borrow_mut()
+                    .retain(|candidate| !Rc::ptr_eq(candidate, entry));
+                self.remove_row(&entry.row);
+                true
+            }
+            Err(error) => {
+                self.error("Could not remove the download", &error);
+                false
             }
         }
+    }
+
+    fn remove_transfers(self: &Rc<Self>, entries: Vec<Rc<Entry>>, trash_data: bool) {
+        for entry in entries {
+            if entry.status.get().holds_slot() {
+                entry.pending_removal.set(Some(trash_data));
+                self.cancel(&entry);
+                self.display(&entry, Status::Cancelling, "Stopping before removal…");
+            } else {
+                self.remove_transfer(&entry, trash_data);
+            }
+        }
+        self.pump();
     }
 
     fn remove_row(&self, row: &adw::ActionRow) {
@@ -848,17 +936,130 @@ impl Queue {
                 }
             }
         });
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        self.add_remove_actions(&popover, &content);
         popover.set_child(Some(&content));
         menu.set_popover(Some(&popover));
         menu
     }
 
-    fn targets(&self, action: BatchAction, all: bool) -> VecDeque<Rc<Entry>> {
-        let selected = self
-            .list
+    fn add_remove_actions(self: &Rc<Self>, popover: &gtk::Popover, content: &gtk::Box) {
+        for (label, action) in [
+            ("Remove Selected Entries", RemoveAction::Selected),
+            ("Move Selected Files to Trash…", RemoveAction::Trash),
+            ("Clear Completed", RemoveAction::Completed),
+            ("Clear Failed", RemoveAction::Failed),
+        ] {
+            let button = gtk::Button::with_label(label);
+            button.add_css_class("flat");
+            let queue = Rc::downgrade(self);
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                popover,
+                move |_| {
+                    popover.popdown();
+                    if let Some(queue) = queue.upgrade() {
+                        queue.apply_removal(action);
+                    }
+                }
+            ));
+            let queue = Rc::downgrade(self);
+            popover.connect_map(glib::clone!(
+                #[weak]
+                button,
+                move |_| {
+                    if let Some(queue) = queue.upgrade() {
+                        let (entries, history) = queue.removal_targets(action);
+                        button.set_sensitive(!entries.is_empty() || !history.is_empty());
+                    }
+                }
+            ));
+            content.append(&button);
+        }
+    }
+
+    fn removal_targets(&self, action: RemoveAction) -> (Vec<Rc<Entry>>, Vec<HistoryRow>) {
+        let selected = self.selected_rows();
+        let contains = |row: &adw::ActionRow| {
+            selected
+                .iter()
+                .any(|item| item == row.upcast_ref::<gtk::ListBoxRow>())
+        };
+        let entries = self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|entry| {
+                entry.pending_removal.get().is_none()
+                    && match action {
+                        RemoveAction::Selected | RemoveAction::Trash => contains(&entry.row),
+                        RemoveAction::Failed => entry.status.get() == Status::Failed,
+                        RemoveAction::Completed => false,
+                    }
+            })
+            .cloned()
+            .collect();
+        let history = self
+            .history
+            .borrow()
+            .iter()
+            .filter(|item| match action {
+                RemoveAction::Selected => contains(&item.row),
+                RemoveAction::Trash => contains(&item.row) && item.entry.owned_file.is_some(),
+                RemoveAction::Completed => item.entry.outcome() == history::Outcome::Completed,
+                RemoveAction::Failed => item.entry.outcome() == history::Outcome::Failed,
+            })
+            .cloned()
+            .collect();
+        (entries, history)
+    }
+
+    fn apply_removal(self: &Rc<Self>, action: RemoveAction) {
+        let (entries, history) = self.removal_targets(action);
+        if entries.is_empty() && history.is_empty() {
+            return;
+        }
+        if action != RemoveAction::Trash {
+            self.remove_history_entries(history, false);
+            self.remove_transfers(entries, false);
+            return;
+        }
+        let Some(parent) = self.parent() else {
+            return;
+        };
+        let dialog = gtk::MessageDialog::builder().transient_for(&parent).modal(true)
+            .text("Move selected download files to Trash?")
+            .secondary_text("Shelter will stop the selected transfers, move their files and partial files to Trash, and remove their entries.")
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let trash = dialog.add_button("Move to Trash", gtk::ResponseType::Accept);
+        trash.add_css_class("destructive-action");
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        let queue = self.clone();
+        dialog.connect_response(move |dialog, response| {
+            if response == gtk::ResponseType::Accept {
+                queue.remove_history_entries(history.clone(), true);
+                queue.remove_transfers(entries.clone(), true);
+            }
+            dialog.close();
+        });
+        dialog.present();
+    }
+
+    fn selected_rows(&self) -> Vec<gtk::ListBoxRow> {
+        self.list
             .upgrade()
-            .map(|list| list.selected_rows())
-            .unwrap_or_default();
+            .map(|list| {
+                list.selected_rows()
+                    .into_iter()
+                    .filter(|row| row.is_child_visible())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn targets(&self, action: BatchAction, all: bool) -> VecDeque<Rc<Entry>> {
+        let selected = self.selected_rows();
         self.entries
             .borrow()
             .iter()
@@ -989,6 +1190,14 @@ impl BatchAction {
             Self::Retry => matches!(status, Status::Failed | Status::Cancelled),
         }
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RemoveAction {
+    Selected,
+    Trash,
+    Completed,
+    Failed,
 }
 
 pub enum Finished {

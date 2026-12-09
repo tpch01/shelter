@@ -125,6 +125,81 @@ struct Publication {
     length: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OwnedFile {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+}
+
+impl OwnedFile {
+    fn capture(
+        path: PathBuf,
+        transfer: &Transfer,
+        expected_length: Option<u64>,
+    ) -> io::Result<Option<Self>> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !meta.is_file()
+            || meta.dev() != transfer.device
+            || meta.ino() != transfer.inode
+            || expected_length.is_some_and(|length| meta.len() != length)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The download file was changed or replaced; it was kept",
+            ));
+        }
+        Ok(Some(Self {
+            path,
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        }))
+    }
+
+    pub fn trash(&self) -> io::Result<()> {
+        use gtk::gio::{self, prelude::FileExt};
+        self.remove_with(|path| {
+            gio::File::for_path(path)
+                .trash(gio::Cancellable::NONE)
+                .map_err(io::Error::other)
+        })
+    }
+
+    fn remove_with(&self, remove: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        if !self.path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid download path",
+            ));
+        }
+        match self.path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.dev() == self.device
+                    && meta.ino() == self.inode
+                    && meta.len() == self.length
+                    && (meta.mtime(), meta.mtime_nsec()) == self.modified =>
+            {
+                remove(&self.path)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The download file was changed or replaced; it was kept",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 pub struct Conflict(pub String);
 
 impl std::fmt::Debug for Conflict {
@@ -174,6 +249,11 @@ impl Job {
             })
     }
 
+    pub fn progress(&self) -> Option<(u64, Option<u64>)> {
+        let transfer = self.transfer.as_ref()?;
+        (transfer.committed > 0).then_some((transfer.committed, transfer.total))
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -219,11 +299,55 @@ impl Job {
         Ok(lock)
     }
 
+    pub fn completed_file(&self, path: &Path) -> Option<OwnedFile> {
+        let publication = self.publication.as_ref()?;
+        if path != self.directory.join(&publication.name) {
+            return None;
+        }
+        OwnedFile::capture(
+            path.to_owned(),
+            self.transfer.as_ref()?,
+            Some(publication.length),
+        )
+        .ok()
+        .flatten()
+    }
+
     pub fn forget(&self, store: &Path) -> io::Result<()> {
+        self.remove(store, false)
+    }
+
+    pub fn remove(&self, store: &Path, trash_data: bool) -> io::Result<()> {
         let _lock = self.lock(store)?;
+        if trash_data {
+            Self::load(&self.record(store))?.trash_payload()?;
+        }
         fs::remove_file(self.record(store))?;
         fs::remove_file(self.record(store).with_extension("lock"))?;
         File::open(store)?.sync_all()
+    }
+
+    fn trash_payload(&self) -> io::Result<()> {
+        let Some(transfer) = &self.transfer else {
+            return Ok(());
+        };
+        let partial = OwnedFile::capture(self.partial(), transfer, None)?;
+        let final_file = if let Some(publication) = &self.publication {
+            let path = self.directory.join(&publication.name);
+            match OwnedFile::capture(path, transfer, Some(publication.length)) {
+                // If a destination blocked publication, it is unrelated to this job.
+                Err(error) if partial.is_some() && error.kind() == io::ErrorKind::InvalidData => {
+                    None
+                }
+                other => other?,
+            }
+        } else {
+            None
+        };
+        for file in [partial, final_file].into_iter().flatten() {
+            file.trash()?;
+        }
+        Ok(())
     }
 
     pub fn load_all(store: &Path) -> io::Result<Vec<io::Result<Self>>> {
@@ -955,4 +1079,51 @@ pub fn error_message(error: &(dyn Error + 'static)) -> String {
         };
     }
     error.to_string()
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_partial_data_when_removing_only_the_record() {
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-remove-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        let store = directory.join("records");
+        let url = Url::parse("https://example.test/file").unwrap();
+        let job = Job::new(&url, directory.clone(), false, false);
+        job.save(&store).unwrap();
+        fs::write(job.partial(), b"partial data").unwrap();
+        job.remove(&store, false).unwrap();
+        assert!(Job::load_all(&store).unwrap().is_empty());
+        assert_eq!(fs::read(job.partial()).unwrap(), b"partial data");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_trash_a_replacement_at_the_same_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-replaced-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("file.txt");
+        fs::write(&path, b"original").unwrap();
+        let meta = path.symlink_metadata().unwrap();
+        let owned = OwnedFile {
+            path: path.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        };
+        fs::rename(&path, directory.join("original.txt")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        let result = owned.remove_with(|_| panic!("Trash must not be called for a replacement"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), b"replaced");
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

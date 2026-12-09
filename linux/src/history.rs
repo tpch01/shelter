@@ -14,6 +14,8 @@ pub struct HistoryEntry {
     pub recipe: Option<crate::direct::Recipe>,
     #[serde(default)]
     pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub owned_file: Option<crate::direct::OwnedFile>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -71,15 +73,12 @@ impl HistoryStore {
         self.save(&entries)
     }
 
-    pub fn clear(&self) -> io::Result<()> {
-        self.load()?;
-        self.save(&[])
-    }
-
-    pub fn remove(&self, entry: &HistoryEntry) -> io::Result<()> {
+    pub fn remove_entries(&self, removal: &[HistoryEntry]) -> io::Result<()> {
         let mut entries = self.load()?;
-        if let Some(index) = entries.iter().position(|item| item == entry) {
-            entries.remove(index);
+        for entry in removal {
+            if let Some(index) = entries.iter().position(|item| item == entry) {
+                entries.remove(index);
+            }
         }
         self.save(&entries)
     }
@@ -136,6 +135,7 @@ mod tests {
             id: None,
             recipe: None,
             path: None,
+            owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
@@ -155,11 +155,12 @@ mod tests {
                 id: None,
                 recipe: None,
                 path: None,
+                owned_file: None,
                 name: "file".into(),
                 status: "Completed".into()
             })
             .is_err());
-        assert!(store.clear().is_err());
+        assert!(store.remove_entries(&[]).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid json");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -172,12 +173,13 @@ mod tests {
             id: None,
             recipe: None,
             path: None,
+            owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
         store.append(entry.clone()).unwrap();
         store.append(entry.clone()).unwrap();
-        store.remove(&entry).unwrap();
+        store.remove_entries(std::slice::from_ref(&entry)).unwrap();
         assert_eq!(store.load().unwrap(), vec![entry]);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
