@@ -22,3 +22,16 @@
 .shelter-downloads progressbar progress {
   min-height: 5px;
 }
+
+.shelter-details-pane {
+  background-color: @window_bg_color;
+  color: @window_fg_color;
+}
+
+.shelter-details-pane:dir(ltr) {
+  border-left: 1px solid @borders;
+}
+
+.shelter-details-pane:dir(rtl) {
+  border-right: 1px solid @borders;
+}

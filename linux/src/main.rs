@@ -64,12 +64,12 @@ fn build_ui(app: &adw::Application) {
     let library = ui::Library::new(app);
     let window = library.window.clone();
     let list = &library.list;
-    let stack = &library.stack;
     let add = &library.add;
-    let queue = queue::Queue::new(list, stack);
+    let queue = queue::Queue::new(&library);
     queue.restore();
     queue.attach_tag_filter(&library);
     queue.attach_header(&library);
+    queue.attach_details(&library);
     library.sidebar_header.pack_end(&queue.actions());
     let details = ui::icon_button("shelter-details-symbolic", "Detalles de descarga");
     details.add_css_class("flat");
@@ -104,7 +104,7 @@ fn build_ui(app: &adw::Application) {
         queue,
         move |_, row| {
             if let Some(row) = row.downcast_ref::<adw::ActionRow>() {
-                queue.show_details(vec![row.clone()]);
+                queue.show_row_details(row);
             }
         }
     ));

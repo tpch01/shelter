@@ -85,15 +85,15 @@ enum Status {
 }
 
 impl Status {
-    fn label(self) -> &'static str {
+    fn presentation(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Waiting => "Waiting",
-            Self::Active => "Active",
-            Self::Pausing => "Pausing",
-            Self::Paused => "Paused",
-            Self::Cancelling => "Cancelling",
-            Self::Cancelled => "Cancelled",
-            Self::Failed => "Failed",
+            Self::Waiting => ("En espera", "shelter-waiting-symbolic", "dim-label"),
+            Self::Active => ("Descargando", "shelter-active-symbolic", "accent"),
+            Self::Pausing => ("Pausando", "shelter-paused-symbolic", "warning"),
+            Self::Paused => ("Pausado", "shelter-paused-symbolic", "warning"),
+            Self::Cancelling => ("Cancelando", "shelter-cancelled-symbolic", "dim-label"),
+            Self::Cancelled => ("Cancelado", "shelter-cancelled-symbolic", "dim-label"),
+            Self::Failed => ("Fallido", "shelter-failed-symbolic", "error"),
         }
     }
 
@@ -194,22 +194,7 @@ impl Entry {
             status,
             Status::Waiting | Status::Active | Status::Paused
         ));
-        let (glyph, tone) = match status {
-            Status::Waiting => ("shelter-waiting-symbolic", "dim-label"),
-            Status::Active => ("shelter-active-symbolic", "accent"),
-            Status::Paused | Status::Pausing => ("shelter-paused-symbolic", "warning"),
-            Status::Cancelling | Status::Cancelled => ("shelter-cancelled-symbolic", "dim-label"),
-            Status::Failed => ("shelter-failed-symbolic", "error"),
-        };
-        let label = match status {
-            Status::Waiting => "En espera",
-            Status::Active => "Descargando",
-            Status::Pausing => "Pausando",
-            Status::Paused => "Pausado",
-            Status::Cancelling => "Cancelando",
-            Status::Cancelled => "Cancelado",
-            Status::Failed => "Fallido",
-        };
+        let (label, glyph, tone) = status.presentation();
         self.columns.set_state(label, glyph, tone);
         if status != Status::Active {
             let amount = self
@@ -242,6 +227,8 @@ type RowAction = Box<dyn Fn(&Rc<Queue>, &adw::ActionRow)>;
 pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
+    details_split: glib::WeakRef<adw::OverlaySplitView>,
+    details: Rc<ui::DetailsPane>,
     settings_path: PathBuf,
     settings: Cell<Settings>,
     traffic: Arc<traffic::Meter>,
@@ -252,15 +239,17 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn new(list: &gtk::ListBox, stack: &gtk::Stack) -> Rc<Self> {
+    pub fn new(library: &ui::Library) -> Rc<Self> {
         let settings_path = glib::user_config_dir().join("shelter").join("queue.json");
         let settings = Settings::load(&settings_path).unwrap_or_else(|error| {
             eprintln!("Could not load Shelter queue preferences: {error}");
             Settings::default()
         });
         Rc::new(Self {
-            list: list.downgrade(),
-            stack: stack.downgrade(),
+            list: library.list.downgrade(),
+            stack: library.stack.downgrade(),
+            details_split: library.details_split.downgrade(),
+            details: library.details.clone(),
             settings_path,
             settings: Cell::new(settings),
             traffic: Arc::new(traffic::Meter::new(
@@ -910,7 +899,7 @@ impl Queue {
             row,
             move |_| {
                 if let Some(queue) = queue.upgrade() {
-                    queue.context_menu(&row, None);
+                    queue.context_menu(&row, row.upcast_ref(), None);
                 }
             }
         ));
@@ -967,21 +956,22 @@ impl Queue {
             let status = transfer.status.get();
             let metrics = transfer.metrics.get();
             let progress = metrics.and_then(|metrics| {
-                metrics.total.filter(|total| *total > 0).map(|total| {
-                    format!(
-                        "{:.0}%",
-                        100.0 * (metrics.bytes as f64 / total as f64).min(1.0)
-                    )
-                })
+                metrics
+                    .total
+                    .filter(|total| *total > 0)
+                    .map(|total| (metrics.bytes as f64 / total as f64).min(1.0))
             });
+            let (state, icon, tone) = status.presentation();
             return Some(ui::Detail {
                 name,
-                state: status.label(),
+                state,
+                icon,
+                tone,
                 source: Some(job.source().into()),
                 destination: Some(job.directory.clone()),
                 kind: match crate::mediafire::share(&url::Url::parse(job.source()).ok()?) {
-                    Some(_) => "MediaFire file",
-                    None => "Direct download",
+                    Some(_) => "MediaFire",
+                    None => "Descarga directa",
                 },
                 amount: metrics.map(Metrics::amount),
                 progress,
@@ -997,6 +987,7 @@ impl Queue {
                     .filter(|_| status != Status::Active),
                 tags: self.tags_for_id(Some(job.id())),
                 file: None,
+                created_at: job.created_at,
             });
         }
         let item = self.find_history(row)?;
@@ -1017,44 +1008,141 @@ impl Queue {
             .as_ref()
             .and_then(|source| url::Url::parse(source).ok())
         {
-            Some(url) if crate::mediafire::share(&url).is_some() => "MediaFire file",
-            Some(_) => "Direct download",
-            None => "Download",
+            Some(url) if crate::mediafire::share(&url).is_some() => "MediaFire",
+            Some(_) => "Descarga directa",
+            None => "Descarga",
         };
-        let state = match item.outcome() {
-            history::Outcome::Completed => "Completed",
-            history::Outcome::Failed => "Failed",
-            history::Outcome::Cancelled => "Cancelled",
+        let outcome = item.outcome();
+        let (state, icon, tone) = match outcome {
+            history::Outcome::Completed => ("Completado", "shelter-completed-symbolic", "success"),
+            history::Outcome::Failed => Status::Failed.presentation(),
+            history::Outcome::Cancelled => Status::Cancelled.presentation(),
         };
         Some(ui::Detail {
             name,
             state,
+            icon,
+            tone,
             source,
             destination,
             kind,
             file,
             amount: item.size.map(|bytes| glib::format_size(bytes).to_string()),
-            progress: (item.outcome() == history::Outcome::Completed).then(|| "100%".into()),
+            progress: (outcome == history::Outcome::Completed).then_some(1.0),
             speed: None,
             eta: None,
             tags: self.tags_for_id(item.id.as_deref()),
-            message: (item.outcome() != history::Outcome::Completed).then_some(item.status),
+            message: (outcome != history::Outcome::Completed).then_some(item.status),
+            created_at: item.created_at,
         })
     }
 
-    pub fn show_selected_details(self: &Rc<Self>) {
-        self.show_details(self.selected_actions());
+    pub fn attach_details(self: &Rc<Self>, library: &ui::Library) {
+        let split = &library.details_split;
+        library.list.connect_selected_rows_changed(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |_| queue.update_details()
+        ));
+        self.details.close.connect_clicked(glib::clone!(
+            #[weak]
+            split,
+            move |_| split.set_show_sidebar(false)
+        ));
+        let list = &library.list;
+        split.connect_show_sidebar_notify(glib::clone!(
+            #[weak]
+            list,
+            #[weak(rename_to = queue)]
+            self,
+            move |split| {
+                if !split.shows_sidebar() && queue.single_selected().is_some() {
+                    list.unselect_all();
+                }
+            }
+        ));
+        self.details.primary.connect_clicked(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |_| {
+                if let Some(row) = queue.single_selected() {
+                    if let Some(entry) = queue.find_transfer(&row) {
+                        entry.primary.emit_clicked();
+                    } else {
+                        queue.file_action(&row, FileAction::Open);
+                    }
+                }
+            }
+        ));
+        self.details.more.connect_clicked(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |button| {
+                if let Some(row) = queue.single_selected() {
+                    queue.context_menu(&row, button.upcast_ref(), None);
+                }
+            }
+        ));
     }
 
-    pub fn show_details(self: &Rc<Self>, rows: Vec<adw::ActionRow>) {
+    fn single_selected(&self) -> Option<adw::ActionRow> {
+        match self.selected_actions().as_slice() {
+            [row] => Some(row.clone()),
+            _ => None,
+        }
+    }
+
+    fn update_details(&self) {
+        let Some(split) = self.details_split.upgrade() else {
+            return;
+        };
+        let data = self
+            .single_selected()
+            .and_then(|row| self.detail_for(&row).map(|detail| (row, detail)));
+        let Some((row, detail)) = data else {
+            split.set_show_sidebar(false);
+            return;
+        };
+        let primary = if detail.file.is_some() {
+            Some("Abrir")
+        } else {
+            self.find_transfer(&row)
+                .and_then(|entry| match entry.status.get() {
+                    Status::Waiting | Status::Active => Some("Pausar"),
+                    Status::Paused => Some("Reanudar"),
+                    Status::Failed | Status::Cancelled => Some("Reintentar"),
+                    Status::Pausing | Status::Cancelling => None,
+                })
+        };
+        self.details.update(&detail, primary);
+        split.set_show_sidebar(true);
+    }
+
+    pub fn show_row_details(&self, row: &adw::ActionRow) {
+        if let Some(list) = self.list.upgrade() {
+            if self.single_selected().as_ref() != Some(row) {
+                list.unselect_all();
+                list.select_row(Some(row));
+            } else {
+                self.update_details();
+            }
+        }
+    }
+
+    pub fn show_selected_details(self: &Rc<Self>) {
+        let rows = self.selected_actions();
+        match rows.as_slice() {
+            [] => (),
+            [_] => self.update_details(),
+            _ => self.show_batch_details(rows),
+        }
+    }
+
+    fn show_batch_details(self: &Rc<Self>, rows: Vec<adw::ActionRow>) {
         let Some(parent) = self.parent() else {
             return;
         };
-        if rows.is_empty() {
-            return;
-        }
-        let batch = rows.len() > 1;
-        let inspector = ui::Inspector::new(&parent, batch);
+        let inspector = ui::BatchInspector::new(&parent);
         let update = {
             let queue = Rc::downgrade(self);
             let rows = rows.clone();
@@ -1067,60 +1155,35 @@ impl Queue {
             }
         };
         inspector.bind(update);
-        if batch {
-            for (label, action) in [
-                ("Pause", BatchAction::Pause),
-                ("Resume", BatchAction::Resume),
-                ("Cancel", BatchAction::Cancel),
-                ("Retry", BatchAction::Retry),
-            ] {
-                let queue = Rc::downgrade(self);
-                let rows = rows.clone();
-                let button = gtk::Button::with_label(label);
-                inspector.add_action(&button);
-                let action_queue = queue.clone();
-                let action_rows = rows.clone();
-                button.connect_clicked(move |_| {
-                    if let Some(queue) = action_queue.upgrade() {
-                        let entries = action_rows
-                            .iter()
-                            .filter_map(|row| queue.find_transfer(row))
-                            .filter(|entry| action.applies(entry.status.get()))
-                            .collect();
-                        queue.apply_targets(action, entries);
-                    }
-                });
-                inspector.when_updated(move |_| {
-                    button.set_sensitive(queue.upgrade().is_some_and(|queue| {
-                        rows.iter()
-                            .filter_map(|row| queue.find_transfer(row))
-                            .any(|entry| action.applies(entry.status.get()))
-                    }));
-                });
-            }
-        } else {
-            for (label, action) in [
-                ("Open File", FileAction::Open),
-                ("Show in Folder", FileAction::Reveal),
-                ("Copy Source URL", FileAction::Copy),
-            ] {
-                let queue = Rc::downgrade(self);
-                let row = rows[0].clone();
-                let button = gtk::Button::with_label(label);
-                inspector.add_action(&button);
-                button.connect_clicked(move |_| {
-                    if let Some(queue) = queue.upgrade() {
-                        queue.file_action(&row, action);
-                    }
-                });
-                inspector.when_updated(move |details| {
-                    button.set_sensitive(
-                        details
-                            .first()
-                            .is_some_and(|detail| action.available(detail)),
-                    );
-                });
-            }
+        for (label, action) in [
+            ("Pause", BatchAction::Pause),
+            ("Resume", BatchAction::Resume),
+            ("Cancel", BatchAction::Cancel),
+            ("Retry", BatchAction::Retry),
+        ] {
+            let queue = Rc::downgrade(self);
+            let rows = rows.clone();
+            let button = gtk::Button::with_label(label);
+            inspector.add_action(&button);
+            let action_queue = queue.clone();
+            let action_rows = rows.clone();
+            button.connect_clicked(move |_| {
+                if let Some(queue) = action_queue.upgrade() {
+                    let entries = action_rows
+                        .iter()
+                        .filter_map(|row| queue.find_transfer(row))
+                        .filter(|entry| action.applies(entry.status.get()))
+                        .collect();
+                    queue.apply_targets(action, entries);
+                }
+            });
+            inspector.when_updated(move |_| {
+                button.set_sensitive(queue.upgrade().is_some_and(|queue| {
+                    rows.iter()
+                        .filter_map(|row| queue.find_transfer(row))
+                        .any(|entry| action.applies(entry.status.get()))
+                }));
+            });
         }
         let edit = gtk::Button::with_label("Edit Tags…");
         inspector.add_action(&edit);
@@ -1154,7 +1217,7 @@ impl Queue {
             move |click, _, x, y| {
                 if let Some(queue) = queue.upgrade() {
                     click.set_state(gtk::EventSequenceState::Claimed);
-                    queue.context_menu(&row, Some((x as i32, y as i32)));
+                    queue.context_menu(&row, row.upcast_ref(), Some((x as i32, y as i32)));
                 }
             }
         ));
@@ -1172,7 +1235,7 @@ impl Queue {
                         && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK))
                 {
                     if let Some(queue) = queue.upgrade() {
-                        queue.context_menu(&row, None);
+                        queue.context_menu(&row, row.upcast_ref(), None);
                         return glib::Propagation::Stop;
                     }
                 }
@@ -1182,12 +1245,17 @@ impl Queue {
         row.add_controller(key);
     }
 
-    fn context_menu(self: &Rc<Self>, row: &adw::ActionRow, location: Option<(i32, i32)>) {
+    fn context_menu(
+        self: &Rc<Self>,
+        row: &adw::ActionRow,
+        anchor: &gtk::Widget,
+        location: Option<(i32, i32)>,
+    ) {
         let Some(detail) = self.detail_for(row) else {
             return;
         };
         let popover = gtk::Popover::new();
-        popover.set_parent(row);
+        popover.set_parent(anchor);
         popover.connect_closed(|popover| popover.unparent());
         if let Some((x, y)) = location {
             popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x, y, 1, 1)));
@@ -1216,10 +1284,12 @@ impl Queue {
             ));
             content.append(&button);
         };
-        add(
-            "Details",
-            Box::new(|queue, row| queue.show_details(vec![row.clone()])),
-        );
+        if anchor == row.upcast_ref::<gtk::Widget>() {
+            add(
+                "Details",
+                Box::new(|queue, row| queue.show_row_details(row)),
+            );
+        }
         add(
             "Edit Tags…",
             Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
@@ -1670,6 +1740,13 @@ impl Queue {
                     let Some(queue) = queue.upgrade() else {
                         return glib::ControlFlow::Break;
                     };
+                    if queue
+                        .details_split
+                        .upgrade()
+                        .is_some_and(|split| split.shows_sidebar())
+                    {
+                        queue.update_details();
+                    }
                     let can_pause = !queue.targets(BatchAction::Pause, true).is_empty();
                     let can_resume = !queue.targets(BatchAction::Resume, true).is_empty();
                     let (icon, label) = if can_pause {

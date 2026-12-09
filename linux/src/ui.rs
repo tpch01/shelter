@@ -46,6 +46,8 @@ pub struct Library {
     pub window: adw::ApplicationWindow,
     pub sidebar_header: adw::HeaderBar,
     pub sidebar_tools: gtk::Box,
+    pub details_split: adw::OverlaySplitView,
+    pub details: Rc<DetailsPane>,
     pub rates: gtk::Label,
     pub play: gtk::Button,
     pub clear: gtk::Button,
@@ -176,7 +178,19 @@ impl Library {
         toolbar.set_hexpand(true);
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&narrow_controls);
-        toolbar.set_content(Some(&stack));
+        let details = Rc::new(DetailsPane::new());
+        let details_split = adw::OverlaySplitView::builder()
+            .content(&stack)
+            .sidebar(&details.widget)
+            .sidebar_position(gtk::PackType::End)
+            .min_sidebar_width(280.0)
+            .max_sidebar_width(340.0)
+            .sidebar_width_fraction(0.29)
+            .pin_sidebar(true)
+            .show_sidebar(false)
+            .enable_show_gesture(false)
+            .build();
+        toolbar.set_content(Some(&details_split));
 
         let sidebar_header = adw::HeaderBar::builder()
             .title_widget(&adw::WindowTitle::new("Shelter", ""))
@@ -280,11 +294,19 @@ impl Library {
             .height_request(360)
             .content(&layout)
             .build();
+        let compact_details = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            1030.0,
+            adw::LengthUnit::Sp,
+        ));
+        compact_details.add_setter(&details_split, "collapsed", Some(&true.to_value()));
+        window.add_breakpoint(compact_details);
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
             780.0,
             adw::LengthUnit::Sp,
         ));
+        narrow.add_setter(&details_split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
         narrow.connect_apply(glib::clone!(
             #[weak]
@@ -387,6 +409,8 @@ impl Library {
             window,
             sidebar_header,
             sidebar_tools,
+            details_split,
+            details,
             rates,
             play,
             clear,
@@ -436,35 +460,261 @@ pub fn action(
 pub struct Detail {
     pub name: String,
     pub state: &'static str,
+    pub icon: &'static str,
+    pub tone: &'static str,
     pub source: Option<String>,
     pub destination: Option<std::path::PathBuf>,
     pub kind: &'static str,
     pub amount: Option<String>,
-    pub progress: Option<String>,
+    pub progress: Option<f64>,
     pub speed: Option<String>,
     pub eta: Option<String>,
     pub message: Option<String>,
     pub tags: Vec<String>,
     pub file: Option<std::path::PathBuf>,
+    pub created_at: u64,
+}
+
+pub struct DetailsPane {
+    pub widget: gtk::Box,
+    pub close: gtk::Button,
+    pub primary: gtk::Button,
+    pub more: gtk::Button,
+    name: gtk::Label,
+    origin: gtk::Label,
+    source: gtk::Label,
+    state: gtk::Label,
+    state_icon: gtk::Image,
+    status: gtk::Box,
+    progress: gtk::ProgressBar,
+    message: gtk::Label,
+    amount: adw::ActionRow,
+    speed: adw::ActionRow,
+    eta: adw::ActionRow,
+    folder: adw::ActionRow,
+    file: adw::ActionRow,
+    tags: adw::ActionRow,
+    activity: adw::PreferencesGroup,
+    created: adw::ActionRow,
+}
+
+impl DetailsPane {
+    fn new() -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        widget.add_css_class("shelter-details-pane");
+        let header = adw::HeaderBar::builder()
+            .title_widget(&adw::WindowTitle::new("Detalles", ""))
+            .show_start_title_buttons(false)
+            .show_end_title_buttons(false)
+            .css_classes(["flat"])
+            .build();
+        let close = icon_button("window-close-symbolic", "Cerrar detalles");
+        close.add_css_class("flat");
+        header.pack_end(&close);
+        widget.append(&header);
+
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        body.set_margin_start(16);
+        body.set_margin_end(16);
+        body.set_margin_top(6);
+        body.set_margin_bottom(16);
+        let identity = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        let name = detail_label();
+        name.add_css_class("title-2");
+        let origin = detail_label();
+        origin.add_css_class("heading");
+        let source = detail_label();
+        source.add_css_class("dim-label");
+        identity.append(&name);
+        identity.append(&origin);
+        identity.append(&source);
+        body.append(&identity);
+
+        let state_block = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        status.set_halign(gtk::Align::Start);
+        status.add_css_class("shelter-status");
+        let state_icon = gtk::Image::new();
+        state_icon.set_pixel_size(14);
+        let state = gtk::Label::new(None);
+        status.append(&state_icon);
+        status.append(&state);
+        state_block.append(&status);
+        let progress = gtk::ProgressBar::builder().show_text(true).build();
+        accessible_label(&progress, "Progreso de la descarga");
+        state_block.append(&progress);
+        let message = detail_label();
+        message.add_css_class("dim-label");
+        state_block.append(&message);
+        body.append(&state_block);
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let primary = gtk::Button::builder()
+            .css_classes(["suggested-action"])
+            .build();
+        let more = icon_button("view-more-symbolic", "Más acciones de la descarga");
+        actions.append(&primary);
+        actions.append(&more);
+        body.append(&actions);
+
+        let transfer = adw::PreferencesGroup::builder()
+            .title("Transferencia")
+            .build();
+        let amount = detail_row(&transfer, "Descargado");
+        let speed = detail_row(&transfer, "Velocidad de descarga");
+        let eta = detail_row(&transfer, "Tiempo restante");
+        body.append(&transfer);
+
+        let location = adw::PreferencesGroup::builder().title("Ubicación").build();
+        let folder = detail_row(&location, "Destino");
+        let file = detail_row(&location, "Archivo guardado");
+        let tags = detail_row(&location, "Etiquetas");
+        body.append(&location);
+
+        let activity = adw::PreferencesGroup::builder().title("Actividad").build();
+        let created = detail_row(&activity, "Añadido");
+        body.append(&activity);
+        widget.append(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .child(&body)
+                .build(),
+        );
+        Self {
+            widget,
+            close,
+            primary,
+            more,
+            name,
+            origin,
+            source,
+            state,
+            state_icon,
+            status,
+            progress,
+            message,
+            amount,
+            speed,
+            eta,
+            folder,
+            file,
+            tags,
+            activity,
+            created,
+        }
+    }
+
+    pub fn update(&self, detail: &Detail, primary: Option<&str>) {
+        let host = detail
+            .source
+            .as_deref()
+            .and_then(|link| url::Url::parse(link).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let origin = host.map_or_else(
+            || detail.kind.to_owned(),
+            |host| format!("{} · {host}", detail.kind),
+        );
+        let tags = (!detail.tags.is_empty()).then(|| detail.tags.join(", "));
+        let created = recorded_date(detail.created_at).and_then(|date| date.format("%x %X").ok());
+        let folder = detail
+            .destination
+            .as_deref()
+            .map(|path| path.to_string_lossy());
+        let file = detail.file.as_deref().map(|path| path.to_string_lossy());
+        for (label, value) in [
+            (&self.name, Some(detail.name.as_str())),
+            (&self.origin, Some(origin.as_str())),
+            (&self.source, detail.source.as_deref()),
+            (&self.state, Some(detail.state)),
+            (
+                &self.message,
+                detail.message.as_deref().filter(|text| !text.is_empty()),
+            ),
+        ] {
+            label.set_visible(value.is_some());
+            let text = value.unwrap_or_default();
+            if label.text() != text {
+                label.set_text(text);
+            }
+        }
+        self.state_icon.set_icon_name(Some(detail.icon));
+        set_status_tone(&self.status, detail.tone);
+        self.progress.set_visible(detail.progress.is_some());
+        if let Some(fraction) = detail.progress {
+            self.progress.set_fraction(fraction);
+        }
+        self.primary.set_visible(primary.is_some());
+        if let Some(label) = primary {
+            self.primary.set_label(label);
+        }
+        self.activity.set_visible(created.is_some());
+        for (row, value) in [
+            (&self.amount, Some(detail.amount.as_deref().unwrap_or("—"))),
+            (&self.speed, Some(detail.speed.as_deref().unwrap_or("—"))),
+            (&self.eta, detail.eta.as_deref()),
+            (&self.folder, folder.as_deref()),
+            (&self.file, file.as_deref()),
+            (&self.tags, tags.as_deref()),
+            (&self.created, created.as_deref()),
+        ] {
+            row.set_visible(value.is_some());
+            if let Some(text) = value {
+                if row.subtitle().as_deref() != Some(text) {
+                    row.set_subtitle(text);
+                }
+            }
+        }
+    }
+}
+
+fn detail_label() -> gtk::Label {
+    gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .build()
+}
+
+fn detail_row(group: &adw::PreferencesGroup, title: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .use_markup(false)
+        .subtitle_selectable(true)
+        .build();
+    group.add(&row);
+    row
+}
+
+fn recorded_date(timestamp: u64) -> Option<glib::DateTime> {
+    (timestamp > 0)
+        .then(|| glib::DateTime::from_unix_local((timestamp / 1_000_000) as i64).ok())
+        .flatten()
+}
+
+fn set_status_tone(widget: &impl IsA<gtk::Widget>, tone: &str) {
+    for class in ["success", "warning", "error", "accent", "dim-label"] {
+        if tone == class {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
 }
 
 type DetailListener = Box<dyn Fn(&[Detail])>;
 
-pub struct Inspector {
+pub struct BatchInspector {
     window: adw::Window,
     fields: Vec<gtk::Label>,
     actions: gtk::FlowBox,
     listeners: Rc<std::cell::RefCell<Vec<DetailListener>>>,
-    batch: bool,
 }
 
-impl Inspector {
-    pub fn new(parent: &gtk::Window, batch: bool) -> Self {
-        let title = if batch {
-            "Selected Downloads"
-        } else {
-            "Download Details"
-        };
+impl BatchInspector {
+    pub fn new(parent: &gtk::Window) -> Self {
+        let title = "Selected Downloads";
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
         let toolbar = adw::ToolbarView::new();
@@ -486,26 +736,10 @@ impl Inspector {
             .column_spacing(18)
             .row_spacing(10)
             .build();
-        let keys: &[&str] = if batch {
-            &["Status", "Downloads"]
-        } else {
-            &[
-                "Status",
-                "Type",
-                "Source",
-                "Destination",
-                "Size",
-                "Progress",
-                "Speed",
-                "Remaining",
-                "Details",
-                "Tags",
-            ]
-        };
         let mut fields = vec![name];
-        for (i, key) in keys.iter().enumerate() {
+        for (i, key) in ["Status", "Downloads"].into_iter().enumerate() {
             let caption = gtk::Label::builder()
-                .label(*key)
+                .label(key)
                 .xalign(0.0)
                 .valign(gtk::Align::Start)
                 .css_classes(["dim-label"])
@@ -540,7 +774,7 @@ impl Inspector {
             .transient_for(parent)
             .destroy_with_parent(true)
             .default_width(500)
-            .default_height(if batch { 320 } else { 450 })
+            .default_height(320)
             .content(&toolbar)
             .build();
         let keys = gtk::EventControllerKey::new();
@@ -564,7 +798,6 @@ impl Inspector {
             fields,
             actions,
             listeners: Rc::default(),
-            batch,
         }
     }
 
@@ -583,7 +816,6 @@ impl Inspector {
             .map(|field| field.downgrade())
             .collect::<Vec<_>>();
         let window = self.window.downgrade();
-        let batch = self.batch;
         let listeners = self.listeners.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
             let Some(window) = window.upgrade() else {
@@ -595,50 +827,23 @@ impl Inspector {
             let Some(details) = details() else {
                 return glib::ControlFlow::Break;
             };
-            let values = if batch {
-                let mut counts = std::collections::BTreeMap::new();
-                for detail in &details {
-                    *counts.entry(detail.state).or_insert(0u32) += 1;
-                }
-                vec![
-                    format!("{} Selected", details.len()),
-                    counts
-                        .into_iter()
-                        .map(|(state, count)| format!("{count} {state}"))
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                    details
-                        .iter()
-                        .map(|detail| detail.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ]
-            } else if let Some(detail) = details.first() {
-                let or_dash = |value: Option<&str>| value.unwrap_or("—").to_owned();
-                vec![
-                    detail.name.clone(),
-                    detail.state.into(),
-                    detail.kind.into(),
-                    or_dash(detail.source.as_deref()),
-                    detail
-                        .file
-                        .as_ref()
-                        .or(detail.destination.as_ref())
-                        .map_or_else(|| "—".into(), |path| path.display().to_string()),
-                    or_dash(detail.amount.as_deref()),
-                    or_dash(detail.progress.as_deref()),
-                    or_dash(detail.speed.as_deref()),
-                    or_dash(detail.eta.as_deref()),
-                    or_dash(detail.message.as_deref()),
-                    if detail.tags.is_empty() {
-                        "—".into()
-                    } else {
-                        detail.tags.join(", ")
-                    },
-                ]
-            } else {
-                vec!["Download Removed".into()]
-            };
+            let mut counts = std::collections::BTreeMap::new();
+            for detail in &details {
+                *counts.entry(detail.state).or_insert(0u32) += 1;
+            }
+            let values = [
+                format!("{} Selected", details.len()),
+                counts
+                    .into_iter()
+                    .map(|(state, count)| format!("{count} {state}"))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                details
+                    .iter()
+                    .map(|detail| detail.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ];
             for (index, field) in weak_fields.iter().enumerate() {
                 if let Some(field) = field.upgrade() {
                     let value = values.get(index).map_or("—", String::as_str);
@@ -859,10 +1064,7 @@ impl RowColumns {
             None => "",
         };
         self.source_kind.set_text(kind);
-        let date = (created > 0)
-            .then(|| glib::DateTime::from_unix_local((created / 1_000_000) as i64).ok())
-            .flatten();
-        if let Some(date) = date {
+        if let Some(date) = recorded_date(created) {
             let short = date.format("%x").unwrap_or_default();
             let full = date.format("%x %X").unwrap_or_default();
             self.created.set_text(&short);
@@ -877,13 +1079,7 @@ impl RowColumns {
         self.state.set_text(state);
         self.state.set_tooltip_text(Some(state));
         self.state_icon.set_icon_name(Some(icon));
-        for class in ["success", "warning", "error", "accent", "dim-label"] {
-            if tone == class {
-                self.status.add_css_class(class);
-            } else {
-                self.status.remove_css_class(class);
-            }
-        }
+        set_status_tone(&self.status, tone);
     }
 
     pub fn set_transfer(&self, amount: &str, speed: &str, eta: &str) {
