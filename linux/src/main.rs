@@ -1,6 +1,7 @@
 use adw::prelude::*;
 use gtk::glib;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -79,6 +80,8 @@ fn build_ui(app: &adw::Application) {
             dialog.set_default_response(gtk::ResponseType::Accept);
             dialog.connect_response(glib::clone!(
                 #[weak]
+                window,
+                #[weak]
                 list,
                 #[weak]
                 stack,
@@ -87,8 +90,38 @@ fn build_ui(app: &adw::Application) {
                         let text = entry.text().to_string();
                         match url::Url::parse(&text) {
                             Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                                start_download(url, &list);
-                                stack.set_visible_child_name("downloads");
+                                let chooser = gtk::FileChooserNative::new(
+                                    Some("Choose Download Folder"),
+                                    Some(&window),
+                                    gtk::FileChooserAction::SelectFolder,
+                                    Some("Select"),
+                                    Some("Cancel"),
+                                );
+                                if let Some(folder) =
+                                    glib::user_special_dir(glib::UserDirectory::Downloads)
+                                {
+                                    let _ = chooser.set_current_folder(Some(
+                                        &gtk::gio::File::for_path(folder),
+                                    ));
+                                }
+                                chooser.connect_response(glib::clone!(
+                                    #[weak]
+                                    list,
+                                    #[weak]
+                                    stack,
+                                    move |chooser, response| {
+                                        if response == gtk::ResponseType::Accept {
+                                            if let Some(folder) =
+                                                chooser.file().and_then(|file| file.path())
+                                            {
+                                                start_download(url.clone(), folder, &list);
+                                                stack.set_visible_child_name("downloads");
+                                            }
+                                        }
+                                        chooser.destroy();
+                                    }
+                                ));
+                                chooser.show();
                             }
                             _ => {
                                 entry.add_css_class("error");
@@ -112,7 +145,7 @@ enum Update {
     Cancelled,
 }
 
-fn start_download(url: url::Url, list: &gtk::ListBox) {
+fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
     let name = url
         .path_segments()
         .and_then(|mut parts| parts.next_back())
@@ -142,7 +175,8 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
     });
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = download(&url, &sender, &cancelled).map_err(|error| error.to_string());
+        let result =
+            download(&url, directory, &sender, &cancelled).map_err(|error| error.to_string());
         let update = if cancelled.load(Ordering::Relaxed) && result.is_err() {
             Update::Cancelled
         } else {
@@ -194,6 +228,7 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
 
 fn download(
     url: &url::Url,
+    directory: PathBuf,
     sender: &mpsc::Sender<Update>,
     cancelled: &AtomicBool,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -202,8 +237,6 @@ fn download(
         .and_then(|mut parts| parts.next_back())
         .filter(|name| !name.is_empty() && *name != "." && *name != "..")
         .ok_or("The URL must end in a filename")?;
-    let directory = glib::user_special_dir(glib::UserDirectory::Downloads)
-        .ok_or("Downloads folder is unavailable")?;
     let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
     let total = response.content_length();
