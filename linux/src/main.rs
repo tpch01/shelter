@@ -303,3 +303,79 @@ fn download(
     }
     Ok(path.display().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn run_download(
+        response: &'static [u8],
+        existing: Option<&[u8]>,
+    ) -> (Result<String, String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            stream.write_all(response).unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("file.txt");
+        if let Some(contents) = existing {
+            std::fs::write(&path, contents).unwrap();
+        }
+        let (sender, _) = mpsc::channel();
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let result = download(
+            &url,
+            directory.clone(),
+            &sender,
+            &AtomicBool::new(false),
+            &(Mutex::new(false), Condvar::new()),
+        )
+        .map_err(|error| error.to_string());
+        server.join().unwrap();
+        let contents = std::fs::read(&path).unwrap_or_default();
+        std::fs::remove_dir_all(directory).unwrap();
+        (result, contents)
+    }
+
+    #[test]
+    fn downloads_complete_response() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            None,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(contents, b"hello");
+    }
+
+    #[test]
+    fn rejects_truncated_response() {
+        let (result, _) = run_download(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello",
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn does_not_overwrite_existing_file() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            Some(b"original"),
+        );
+        assert!(result.is_err());
+        assert_eq!(contents, b"original");
+    }
+}
