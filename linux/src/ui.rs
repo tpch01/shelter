@@ -132,7 +132,12 @@ impl Library {
 
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-        let toggle_sidebar = icon_button("shelter-sidebar-symbolic", "Mostrar barra lateral");
+        let toggle_sidebar = gtk::ToggleButton::builder()
+            .icon_name("shelter-sidebar-symbolic")
+            .tooltip_text("Mostrar barra lateral")
+            .css_classes(["flat"])
+            .build();
+        accessible_label(&toggle_sidebar, "Mostrar barra lateral");
         let title = gtk::Label::builder()
             .label("Todas las descargas")
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -245,6 +250,8 @@ impl Library {
             .content(&stack)
             .min_sidebar_width(194.0)
             .max_sidebar_width(225.0)
+            .collapsed(true)
+            .enable_show_gesture(false)
             .show_sidebar(false)
             .build();
         toolbar.set_content(Some(&split));
@@ -261,13 +268,11 @@ impl Library {
                 accessible_label(&toggle_sidebar, label);
             }
         ));
-        toggle_sidebar.connect_clicked(glib::clone!(
-            #[weak]
-            split,
-            move |_| {
-                split.set_show_sidebar(!split.shows_sidebar());
-            }
-        ));
+        toggle_sidebar
+            .bind_property("active", &split, "show-sidebar")
+            .bidirectional()
+            .sync_create()
+            .build();
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -283,7 +288,6 @@ impl Library {
             850.0,
             adw::LengthUnit::Sp,
         ));
-        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
         narrow.connect_apply(glib::clone!(
             #[weak]
@@ -341,7 +345,7 @@ impl Library {
             list,
             move |_| list.invalidate_filter()
         ));
-        navigation.connect_row_selected(glib::clone!(
+        navigation.connect_row_activated(glib::clone!(
             #[weak]
             list,
             #[weak]
@@ -349,15 +353,11 @@ impl Library {
             #[weak]
             split,
             move |_, row| {
-                if let Some((filter, name, _)) =
-                    row.and_then(|row| Filter::PAGES.get(row.index() as usize))
-                {
+                if let Some((filter, name, _)) = Filter::PAGES.get(row.index() as usize) {
                     selected.set(*filter);
                     title.set_text(name);
                     list.invalidate_filter();
-                    if split.is_collapsed() {
-                        split.set_show_sidebar(false);
-                    }
+                    split.set_show_sidebar(false);
                 }
             }
         ));
