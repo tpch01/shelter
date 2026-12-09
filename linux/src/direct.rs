@@ -254,6 +254,10 @@ fn download_attempt(
         return publish(job, store, keep_both);
     }
     let source = Url::parse(&job.source)?;
+    let is_mediafire = matches!(
+        crate::mediafire::share(&source),
+        Some(crate::mediafire::Share::File)
+    );
     let partial = job.partial();
     let mut existing = match &job.transfer {
         Some(transfer) => Some(open_partial(&partial, transfer)?),
@@ -263,21 +267,32 @@ fn download_attempt(
         .transfer
         .as_ref()
         .map_or(0, |transfer| transfer.committed);
-    let resumed = match &job.transfer {
-        Some(transfer) => match (transfer.total, transfer.etag.as_deref()) {
-            (Some(total), Some(etag)) if bytes > 0 && bytes < total => range_response(
-                &Url::parse(&transfer.url)?,
-                headers,
-                controls.cancelled,
-                etag,
-                bytes,
-                total - 1,
-                total,
-            )?,
-            _ => None,
-        },
-        None => None,
-    };
+    let resumed =
+        match &job.transfer {
+            Some(transfer) => match (transfer.total, transfer.etag.as_deref()) {
+                (Some(total), Some(etag)) if bytes > 0 && bytes < total => match range_response(
+                    &Url::parse(&transfer.url)?,
+                    headers,
+                    controls.cancelled,
+                    etag,
+                    bytes,
+                    total - 1,
+                    total,
+                ) {
+                    Err(error)
+                        if is_mediafire
+                            && error.downcast_ref::<crate::HttpStatus>().is_some_and(
+                                |status| matches!(status.0.as_u16(), 401 | 403 | 404 | 410),
+                            ) =>
+                    {
+                        None
+                    }
+                    other => other?,
+                },
+                _ => None,
+            },
+            None => None,
+        };
     let (response, mut file) = if let Some(response) = resumed {
         let file = existing.take().unwrap();
         check_destination(job, &job.transfer.as_ref().unwrap().name, keep_both)?;
@@ -285,7 +300,12 @@ fn download_attempt(
         controls.progress(bytes, job.transfer.as_ref().unwrap().total);
         (response, file)
     } else {
-        let response = request_with_retry(&source, headers, controls.cancelled)?;
+        let (resolved, mediafire_name) = if is_mediafire {
+            crate::mediafire::resolve_file(&source, controls.cancelled)?
+        } else {
+            (source, None)
+        };
+        let response = request_with_retry(&resolved, headers, controls.cancelled)?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(format!(
                 "Unexpected HTTP status for a full download: {}",
@@ -293,13 +313,15 @@ fn download_attempt(
             )
             .into());
         }
-        let name = download_name(
-            response.url(),
-            response
-                .headers()
-                .get(CONTENT_DISPOSITION)
-                .and_then(|value| value.to_str().ok()),
-        );
+        let name = mediafire_name.unwrap_or_else(|| {
+            download_name(
+                response.url(),
+                response
+                    .headers()
+                    .get(CONTENT_DISPOSITION)
+                    .and_then(|value| value.to_str().ok()),
+            )
+        });
         let _ = controls.updates.send(Update::Name(name.clone()));
         check_destination(job, &name, keep_both)?;
         let file = match existing {

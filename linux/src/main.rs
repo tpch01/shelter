@@ -1,6 +1,7 @@
 use adw::prelude::*;
 mod direct;
 mod history;
+mod mediafire;
 use gtk::glib;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -312,6 +313,10 @@ fn build_ui(app: &adw::Application) {
                                         return;
                                     }
                                 };
+                                if mediafire::share(&url).is_some() && !parsed_headers.is_empty() {
+                                    validation.set_text("Use a direct file URL to send custom headers with a MediaFire download.");
+                                    return;
+                                }
                                 let chooser = gtk::FileChooserNative::new(
                                     Some("Choose Download Folder"),
                                     Some(&window),
@@ -337,18 +342,12 @@ fn build_ui(app: &adw::Application) {
                                             if let Some(folder) =
                                                 chooser.file().and_then(|file| file.path())
                                             {
-                                                let job = direct::Job::new(
-                                                    &url,
-                                                    folder,
-                                                    !parsed_headers.is_empty(),
-                                                    parallel,
-                                                );
-                                                queue_download(
-                                                    job,
-                                                    parsed_headers.clone(),
-                                                    &list,
-                                                    &stack,
-                                                );
+                                                if let Some(mediafire::Share::Folder(key)) = mediafire::share(&url) {
+                                                    select_mediafire_files(key.to_owned(), folder, parallel, &list, &stack);
+                                                } else {
+                                                    let job = direct::Job::new(&url, folder, !parsed_headers.is_empty(), parallel);
+                                                    queue_download(job, parsed_headers.clone(), &list, &stack);
+                                                }
                                             }
                                         }
                                         chooser.destroy();
@@ -382,6 +381,136 @@ struct AttemptError {
     message: String,
     conflict: bool,
     cancelled: bool,
+}
+
+fn select_mediafire_files(
+    key: String,
+    folder: PathBuf,
+    parallel: bool,
+    list: &gtk::ListBox,
+    stack: &gtk::Stack,
+) {
+    let Some(window) = list.root().and_downcast::<gtk::Window>() else {
+        return;
+    };
+    let dialog = gtk::Dialog::builder()
+        .title("MediaFire Folder")
+        .transient_for(&window)
+        .modal(true)
+        .default_width(480)
+        .build();
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog.set_response_sensitive(gtk::ResponseType::Accept, false);
+    let status = gtk::Label::new(Some("Loading public files…"));
+    status.set_wrap(true);
+    let content = dialog.content_area();
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_bottom(12);
+    content.append(&status);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let dialog_cancelled = cancelled.clone();
+    dialog.connect_close_request(move |_| {
+        dialog_cancelled.store(true, Ordering::Relaxed);
+        glib::Propagation::Proceed
+    });
+    dialog.connect_response(|dialog, response| {
+        if response != gtk::ResponseType::Accept {
+            dialog.close();
+        }
+    });
+    let (send, receive) = mpsc::channel();
+    let worker_cancelled = cancelled.clone();
+    std::thread::spawn(move || {
+        let _ = send.send(
+            mediafire::list_folder(&key, &worker_cancelled).map_err(|error| error.to_string()),
+        );
+    });
+    glib::timeout_add_local(
+        Duration::from_millis(150),
+        glib::clone!(
+            #[weak]
+            dialog,
+            #[weak]
+            list,
+            #[weak]
+            stack,
+            #[upgrade_or]
+            glib::ControlFlow::Break,
+            move || {
+                if cancelled.load(Ordering::Relaxed) {
+                    return glib::ControlFlow::Break;
+                }
+                let result = match receive.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err("Could not load MediaFire files".into())
+                    }
+                };
+                match result {
+                    Ok(files) => {
+                        status.set_text("Choose files to download");
+                        let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                        let mut files_with_choices = Vec::new();
+                        let accept = dialog.add_button("Download", gtk::ResponseType::Accept);
+                        let selected = std::rc::Rc::new(std::cell::Cell::new(files.len()));
+                        for (name, url) in files {
+                            let check = gtk::CheckButton::with_label(&name);
+                            check.set_active(true);
+                            let count = selected.clone();
+                            check.connect_toggled(glib::clone!(
+                                #[weak]
+                                accept,
+                                move |check| {
+                                    count.set(if check.is_active() {
+                                        count.get() + 1
+                                    } else {
+                                        count.get() - 1
+                                    });
+                                    accept.set_sensitive(count.get() > 0);
+                                }
+                            ));
+                            choices.append(&check);
+                            files_with_choices.push((check, url));
+                        }
+                        let scroll = gtk::ScrolledWindow::builder()
+                            .min_content_height(300)
+                            .child(&choices)
+                            .build();
+                        dialog.content_area().append(&scroll);
+                        dialog.set_response_sensitive(gtk::ResponseType::Accept, true);
+                        let folder = folder.clone();
+                        dialog.connect_response(glib::clone!(
+                            #[weak]
+                            list,
+                            #[weak]
+                            stack,
+                            move |dialog, response| {
+                                if response == gtk::ResponseType::Accept {
+                                    for (choice, url) in &files_with_choices {
+                                        if choice.is_active() {
+                                            let job = direct::Job::new(
+                                                url,
+                                                folder.clone(),
+                                                false,
+                                                parallel,
+                                            );
+                                            queue_download(job, Default::default(), &list, &stack);
+                                        }
+                                    }
+                                    dialog.close();
+                                }
+                            }
+                        ));
+                    }
+                    Err(error) => status.set_text(&error),
+                }
+                glib::ControlFlow::Break
+            }
+        ),
+    );
+    dialog.present();
 }
 
 fn queue_download(
@@ -758,6 +887,17 @@ fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
     row.add_suffix(&button);
 }
 
+#[derive(Debug)]
+struct HttpStatus(reqwest::StatusCode);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
 fn request_with_retry(
     url: &url::Url,
     headers: &reqwest::header::HeaderMap,
@@ -795,7 +935,7 @@ fn request_with_retry(
                     && (response.status().is_server_error()
                         || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS) => {}
             Ok(response) if !response.status().is_success() => {
-                return Err(format!("Unexpected HTTP status: {}", response.status()).into())
+                return Err(HttpStatus(response.status()).into())
             }
             Ok(response) => return Ok(response),
             Err(error) if attempt == 2 || !(error.is_connect() || error.is_timeout()) => {
