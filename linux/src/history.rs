@@ -1,0 +1,95 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HistoryEntry {
+    pub name: String,
+    pub status: String,
+}
+
+pub struct HistoryStore {
+    path: PathBuf,
+}
+
+impl HistoryStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn load(&self) -> io::Result<Vec<HistoryEntry>> {
+        match fs::read(&self.path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn append(&self, entry: HistoryEntry) -> io::Result<()> {
+        let mut entries = self.load()?;
+        entries.push(entry);
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("Invalid history path"))?;
+        fs::create_dir_all(parent)?;
+        let temporary = self.path.with_extension("json.tmp");
+        let data = serde_json::to_vec(&entries).map_err(io::Error::other)?;
+        fs::write(&temporary, data)?;
+        fs::rename(temporary, &self.path)
+    }
+}
+
+pub fn default_path() -> PathBuf {
+    Path::new(&gtk::glib::user_data_dir())
+        .join("shelter")
+        .join("history.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn path() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "shelter-history-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ))
+            .join("history.json")
+    }
+
+    #[test]
+    fn stores_and_loads_entries() {
+        let path = path();
+        let store = HistoryStore::new(path.clone());
+        let entry = HistoryEntry {
+            name: "file.zip".into(),
+            status: "Completed".into(),
+        };
+        store.append(entry.clone()).unwrap();
+        assert_eq!(store.load().unwrap(), vec![entry]);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn damaged_history_is_not_overwritten() {
+        let path = path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"invalid json").unwrap();
+        let store = HistoryStore::new(path.clone());
+        assert!(store
+            .append(HistoryEntry {
+                name: "file".into(),
+                status: "Completed".into()
+            })
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid json");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

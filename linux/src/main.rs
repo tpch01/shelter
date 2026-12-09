@@ -1,4 +1,5 @@
 use adw::prelude::*;
+mod history;
 use gtk::glib;
 use std::io::{Read, Write};
 use std::path::PathBuf;
