@@ -8,7 +8,7 @@ Shelter is an early-stage download manager for Linux, designed to feel at home o
 
 ## Project status
 
-The Linux application in [`linux/`](linux/) is an early prototype. It has not yet been built or tested on Linux. Its current code attempts HTTP and HTTPS downloads to a folder chosen by the user and displays progress. Downloads cannot yet be paused or resumed, the queue is not persisted, and failed downloads may leave partial files. Torrents, media downloads and browser integration have not been ported.
+The Linux application in [`linux/`](linux/) is an early prototype. It has not yet been built or tested on Linux. Its current code attempts HTTP and HTTPS downloads to a folder chosen by the user and displays progress. Downloads can be paused while the connection remains open; the queue is not persisted, and failed downloads may leave partial files. Torrents, media downloads and browser integration have not been ported.
 
 RPM, DEB and AppImage packages are planned; there are no Shelter releases available yet.
 
