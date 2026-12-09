@@ -124,6 +124,40 @@ fn build_ui(app: &adw::Application) {
         .default_height(600)
         .content(&content)
         .build();
+    list.connect_row_activated(glib::clone!(
+        #[weak]
+        window,
+        move |_, row| {
+            if let Some(item) = row.downcast_ref::<adw::ActionRow>() {
+                let dialog = gtk::Dialog::builder()
+                    .title("Download Details")
+                    .transient_for(&window)
+                    .modal(true)
+                    .default_width(480)
+                    .build();
+                dialog.add_button("Close", gtk::ResponseType::Close);
+                let details = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                details.set_margin_top(18);
+                details.set_margin_bottom(18);
+                details.set_margin_start(18);
+                details.set_margin_end(18);
+                let name = gtk::Label::new(Some(&item.title()));
+                name.set_xalign(0.0);
+                name.set_wrap(true);
+                name.set_selectable(true);
+                name.add_css_class("heading");
+                let status = gtk::Label::new(item.subtitle().as_deref());
+                status.set_xalign(0.0);
+                status.set_wrap(true);
+                status.set_selectable(true);
+                details.append(&name);
+                details.append(&status);
+                dialog.content_area().append(&details);
+                dialog.connect_response(|dialog, _| dialog.close());
+                dialog.present();
+            }
+        }
+    ));
     let clear = gtk::Button::builder()
         .icon_name("edit-clear-all-symbolic")
         .tooltip_text("Clear download history")
