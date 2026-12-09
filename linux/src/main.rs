@@ -41,47 +41,50 @@ fn build_ui(app: &adw::Application) {
     let stack = &library.stack;
     let add = &library.add;
     let header = &library.header;
-    list.connect_row_activated(glib::clone!(
-        #[weak]
-        window,
-        move |_, row| {
-            if let Some(item) = row.downcast_ref::<adw::ActionRow>() {
-                let dialog = gtk::Dialog::builder()
-                    .title("Download Details")
-                    .transient_for(&window)
-                    .modal(true)
-                    .default_width(480)
-                    .build();
-                dialog.add_button("Close", gtk::ResponseType::Close);
-                let details = gtk::Box::new(gtk::Orientation::Vertical, 12);
-                details.set_margin_top(18);
-                details.set_margin_bottom(18);
-                details.set_margin_start(18);
-                details.set_margin_end(18);
-                let name = gtk::Label::new(Some(&item.title()));
-                name.set_xalign(0.0);
-                name.set_wrap(true);
-                name.set_selectable(true);
-                name.add_css_class("heading");
-                let status = gtk::Label::new(item.subtitle().as_deref());
-                status.set_xalign(0.0);
-                status.set_wrap(true);
-                status.set_selectable(true);
-                details.append(&name);
-                details.append(&status);
-                dialog.content_area().append(&details);
-                dialog.connect_response(|dialog, _| dialog.close());
-                dialog.present();
-            }
-        }
-    ));
     let queue = queue::Queue::new(list, stack);
     queue.restore();
     header.pack_end(&queue.actions());
+    let details = ui::icon_button("dialog-information-symbolic", "Download Details");
+    details.set_sensitive(false);
+    header.pack_end(&details);
+    list.connect_selected_rows_changed(glib::clone!(
+        #[weak]
+        details,
+        move |list| {
+            details.set_sensitive(!list.selected_rows().is_empty());
+        }
+    ));
+    details.connect_clicked(glib::clone!(
+        #[weak]
+        queue,
+        move |_| queue.show_selected_details()
+    ));
+    ui::action(
+        &window,
+        "download-details",
+        &["<Alt>Return"],
+        glib::clone!(
+            #[weak]
+            queue,
+            move || {
+                queue.show_selected_details();
+            }
+        ),
+    );
+    list.connect_row_activated(glib::clone!(
+        #[weak]
+        queue,
+        move |_, row| {
+            if let Some(row) = row.downcast_ref::<adw::ActionRow>() {
+                queue.show_details(vec![row.clone()]);
+            }
+        }
+    ));
     let preferences = gtk::Button::builder()
         .icon_name("emblem-system-symbolic")
         .tooltip_text("Download preferences")
         .build();
+    ui::accessible_label(&preferences, "Download preferences");
     header.pack_end(&preferences);
     let settings_queue = queue.clone();
     preferences.connect_clicked(move |_| settings_queue.show_preferences());
@@ -102,6 +105,8 @@ fn build_ui(app: &adw::Application) {
                 .placeholder_text("https://example.com/file.zip")
                 .activates_default(true)
                 .build();
+            ui::accessible_label(&entry, "Download URL");
+            entry.grab_focus();
             entry.set_margin_top(18);
             entry.set_margin_bottom(18);
             entry.set_margin_start(18);
@@ -111,6 +116,7 @@ fn build_ui(app: &adw::Application) {
                 .height_request(80)
                 .monospace(true)
                 .build();
+            ui::accessible_label(&headers, "Optional HTTP request headers");
             let headers_section = gtk::Expander::builder()
                 .label("Request headers (optional)")
                 .child(&headers)
@@ -366,28 +372,6 @@ fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
         return None;
     }
     Some((((total - bytes) as f64 * elapsed) / bytes as f64).ceil() as u64)
-}
-
-fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
-    let button = gtk::Button::builder()
-        .icon_name("document-open-symbolic")
-        .tooltip_text("Open downloaded file")
-        .valign(gtk::Align::Center)
-        .build();
-    button.connect_clicked(glib::clone!(
-        #[weak]
-        row,
-        move |_| {
-            let file = gtk::gio::File::for_path(&path);
-            if let Err(error) = gtk::gio::AppInfo::launch_default_for_uri(
-                &file.uri(),
-                None::<&gtk::gio::AppLaunchContext>,
-            ) {
-                row.set_subtitle(&format!("Could not open file: {error}"));
-            }
-        }
-    ));
-    row.add_suffix(&button);
 }
 
 #[derive(Debug)]

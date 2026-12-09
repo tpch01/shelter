@@ -15,6 +15,8 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub path: Option<PathBuf>,
     #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
     pub owned_file: Option<crate::direct::OwnedFile>,
 }
 
@@ -135,6 +137,7 @@ mod tests {
             id: None,
             recipe: None,
             path: None,
+            size: None,
             owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
@@ -155,6 +158,7 @@ mod tests {
                 id: None,
                 recipe: None,
                 path: None,
+                size: None,
                 owned_file: None,
                 name: "file".into(),
                 status: "Completed".into()
@@ -177,6 +181,7 @@ mod tests {
             status: "Completed".into(),
             recipe: Some(job.recipe()),
             path: None,
+            size: None,
             owned_file: None,
         };
         store.append(record).unwrap();
@@ -198,6 +203,7 @@ mod tests {
             id: None,
             recipe: None,
             path: None,
+            size: None,
             owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),

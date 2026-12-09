@@ -47,6 +47,14 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn fresh_job(&self) -> io::Result<Job> {
         let invalid = || {
             io::Error::new(
@@ -229,6 +237,10 @@ impl Job {
             queue_state: QueueState::Interrupted,
             created_at: gtk::glib::real_time().max(0) as u64,
         }
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     pub fn recipe(&self) -> Recipe {

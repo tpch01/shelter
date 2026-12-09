@@ -287,3 +287,266 @@ pub fn action(
         app.set_accels_for_action(&format!("win.{name}"), keys);
     }
 }
+
+pub struct Detail {
+    pub name: String,
+    pub state: &'static str,
+    pub source: Option<String>,
+    pub destination: Option<std::path::PathBuf>,
+    pub kind: &'static str,
+    pub amount: Option<String>,
+    pub progress: Option<String>,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub message: Option<String>,
+    pub file: Option<std::path::PathBuf>,
+}
+
+type DetailListener = Box<dyn Fn(&[Detail])>;
+
+pub struct Inspector {
+    window: adw::Window,
+    fields: Vec<gtk::Label>,
+    actions: gtk::FlowBox,
+    listeners: Rc<std::cell::RefCell<Vec<DetailListener>>>,
+    batch: bool,
+}
+
+impl Inspector {
+    pub fn new(parent: &gtk::Window, batch: bool) -> Self {
+        let title = if batch {
+            "Selected Downloads"
+        } else {
+            "Download Details"
+        };
+        let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        panel.set_margin_start(20);
+        panel.set_margin_end(20);
+        panel.set_margin_top(20);
+        panel.set_margin_bottom(20);
+        let name = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .css_classes(["title-2"])
+            .build();
+        panel.append(&name);
+        let grid = gtk::Grid::builder()
+            .column_spacing(18)
+            .row_spacing(10)
+            .build();
+        let keys: &[&str] = if batch {
+            &["Status", "Downloads"]
+        } else {
+            &[
+                "Status",
+                "Type",
+                "Source",
+                "Destination",
+                "Size",
+                "Progress",
+                "Speed",
+                "Remaining",
+                "Details",
+            ]
+        };
+        let mut fields = vec![name];
+        for (i, key) in keys.iter().enumerate() {
+            let caption = gtk::Label::builder()
+                .label(*key)
+                .xalign(0.0)
+                .valign(gtk::Align::Start)
+                .css_classes(["dim-label"])
+                .build();
+            let value = gtk::Label::builder()
+                .xalign(0.0)
+                .hexpand(true)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .build();
+            use gtk::accessible::Relation;
+            value.update_relation(&[Relation::LabelledBy(&[caption.upcast_ref()])]);
+            grid.attach(&caption, 0, i as i32, 1, 1);
+            grid.attach(&value, 1, i as i32, 1, 1);
+            fields.push(value);
+        }
+        panel.append(&grid);
+        let actions = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .build();
+        panel.append(&actions);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&panel)
+            .build();
+        toolbar.set_content(Some(&scroll));
+        let window = adw::Window::builder()
+            .title(title)
+            .transient_for(parent)
+            .destroy_with_parent(true)
+            .default_width(500)
+            .default_height(if batch { 320 } else { 450 })
+            .content(&toolbar)
+            .build();
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[weak]
+            window,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape {
+                    window.close();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            }
+        ));
+        window.add_controller(keys);
+        Self {
+            window,
+            fields,
+            actions,
+            listeners: Rc::default(),
+            batch,
+        }
+    }
+
+    pub fn add_action(&self, button: &gtk::Button) {
+        self.actions.insert(button, -1);
+    }
+
+    pub fn when_updated(&self, listener: impl Fn(&[Detail]) + 'static) {
+        self.listeners.borrow_mut().push(Box::new(listener));
+    }
+
+    pub fn bind(&self, details: impl Fn() -> Option<Vec<Detail>> + 'static) {
+        let weak_fields = self
+            .fields
+            .iter()
+            .map(|field| field.downgrade())
+            .collect::<Vec<_>>();
+        let window = self.window.downgrade();
+        let batch = self.batch;
+        let listeners = self.listeners.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+            let Some(window) = window.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !window.is_visible() {
+                return glib::ControlFlow::Break;
+            }
+            let Some(details) = details() else {
+                return glib::ControlFlow::Break;
+            };
+            let values = if batch {
+                let mut counts = std::collections::BTreeMap::new();
+                for detail in &details {
+                    *counts.entry(detail.state).or_insert(0u32) += 1;
+                }
+                vec![
+                    format!("{} Selected", details.len()),
+                    counts
+                        .into_iter()
+                        .map(|(state, count)| format!("{count} {state}"))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    details
+                        .iter()
+                        .map(|detail| detail.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ]
+            } else if let Some(detail) = details.first() {
+                let or_dash = |value: Option<&str>| value.unwrap_or("—").to_owned();
+                vec![
+                    detail.name.clone(),
+                    detail.state.into(),
+                    detail.kind.into(),
+                    or_dash(detail.source.as_deref()),
+                    detail
+                        .file
+                        .as_ref()
+                        .or(detail.destination.as_ref())
+                        .map_or_else(|| "—".into(), |path| path.display().to_string()),
+                    or_dash(detail.amount.as_deref()),
+                    or_dash(detail.progress.as_deref()),
+                    or_dash(detail.speed.as_deref()),
+                    or_dash(detail.eta.as_deref()),
+                    or_dash(detail.message.as_deref()),
+                ]
+            } else {
+                vec!["Download Removed".into()]
+            };
+            for (index, field) in weak_fields.iter().enumerate() {
+                if let Some(field) = field.upgrade() {
+                    let value = values.get(index).map_or("—", String::as_str);
+                    if field.text() != value {
+                        field.set_text(value);
+                    }
+                }
+            }
+            for listener in listeners.borrow().iter() {
+                listener(&details);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pub fn present(&self) {
+        self.window.present();
+    }
+}
+
+pub fn open_file(path: &std::path::Path, parent: Option<&gtk::Window>) {
+    let file = gtk::gio::File::for_path(path);
+    if let Err(error) =
+        gtk::gio::AppInfo::launch_default_for_uri(&file.uri(), gtk::gio::AppLaunchContext::NONE)
+    {
+        if let Some(parent) = parent {
+            crate::report_error(parent, "Could not open the file", &error.to_string());
+        }
+    }
+}
+
+pub fn reveal_file(path: std::path::PathBuf, parent: Option<gtk::Window>) {
+    let folder = path.parent().map(std::path::Path::to_path_buf);
+    glib::MainContext::default().spawn_local(async move {
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::gio;
+            let uri = gio::File::for_path(&path).uri().to_string();
+            let arguments = (vec![uri], "").to_variant();
+            if let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await {
+                if bus
+                    .call_future(
+                        Some("org.freedesktop.FileManager1"),
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1",
+                        "ShowItems",
+                        Some(&arguments),
+                        None,
+                        gio::DBusCallFlags::NONE,
+                        2000,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+        if let Some(folder) = folder {
+            open_file(&folder, parent.as_ref());
+        }
+    });
+}
