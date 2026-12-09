@@ -70,11 +70,38 @@ fn build_ui(app: &adw::Application) {
     search.set_margin_top(12);
     search.set_margin_bottom(12);
     let search_filter = search.clone();
+    let filters = gtk::DropDown::from_strings(&[
+        "All downloads",
+        "Active",
+        "Completed",
+        "Failed or cancelled",
+    ]);
+    filters.set_tooltip_text(Some("Filter downloads by status"));
+    filters.set_margin_start(12);
+    filters.set_margin_end(12);
+    filters.set_margin_bottom(12);
+    let selected_filter = filters.clone();
     list.set_filter_func(move |row| {
         let query = search_filter.text().to_lowercase();
-        row.downcast_ref::<adw::ActionRow>()
-            .is_some_and(|item| item.title().to_lowercase().contains(&query))
+        row.downcast_ref::<adw::ActionRow>().is_some_and(|item| {
+            let status = item
+                .subtitle()
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            let matches_status = match selected_filter.selected() {
+                1 => item.widget_name() != "shelter-history",
+                2 => status.starts_with("Saved to "),
+                3 => status.starts_with("Failed:") || status.starts_with("Cancelled"),
+                _ => true,
+            };
+            matches_status && item.title().to_lowercase().contains(&query)
+        })
     });
+    filters.connect_selected_notify(glib::clone!(
+        #[weak]
+        list,
+        move |_| list.invalidate_filter()
+    ));
     search.connect_search_changed(glib::clone!(
         #[weak]
         list,
@@ -85,6 +112,7 @@ fn build_ui(app: &adw::Application) {
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
     content.append(&search);
+    content.append(&filters);
     content.append(&stack);
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -270,6 +298,7 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         .build();
     row.add_suffix(&cancel);
     list.append(&row);
+    let filter_list = list.downgrade();
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = cancelled.clone();
     let cancel_pause = paused.clone();
@@ -333,6 +362,9 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
                         Err(error) => row.set_subtitle(&format!("Failed: {error}")),
                     }
                     record_history(&row);
+                    if let Some(list) = filter_list.upgrade() {
+                        list.invalidate_filter();
+                    }
                     return glib::ControlFlow::Break;
                 }
                 Update::Cancelled => {
@@ -340,6 +372,9 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
                     pause.set_visible(false);
                     row.set_subtitle("Cancelled · a partial file may have been retained");
                     record_history(&row);
+                    if let Some(list) = filter_list.upgrade() {
+                        list.invalidate_filter();
+                    }
                     return glib::ControlFlow::Break;
                 }
             }
