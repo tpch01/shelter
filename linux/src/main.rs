@@ -276,6 +276,11 @@ fn build_ui(app: &adw::Application) {
             headers_section.set_margin_end(18);
             headers_section.set_margin_bottom(12);
             dialog.content_area().append(&headers_section);
+            let connections = gtk::CheckButton::with_label("Use two connections when supported");
+            connections.set_margin_start(18);
+            connections.set_margin_end(18);
+            connections.set_margin_bottom(12);
+            dialog.content_area().append(&connections);
             let validation = gtk::Label::new(None);
             validation.add_css_class("error");
             validation.set_margin_start(18);
@@ -321,6 +326,7 @@ fn build_ui(app: &adw::Application) {
                                         &gtk::gio::File::for_path(folder),
                                     ));
                                 }
+                                let parallel = connections.is_active();
                                 chooser.connect_response(glib::clone!(
                                     #[weak]
                                     list,
@@ -335,7 +341,7 @@ fn build_ui(app: &adw::Application) {
                                                     &url,
                                                     folder,
                                                     !parsed_headers.is_empty(),
-                                                    false,
+                                                    parallel,
                                                 );
                                                 queue_download(
                                                     job,
@@ -1068,6 +1074,94 @@ mod tests {
             b"first"
         );
         server.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn downloads_two_validated_ranges_concurrently() {
+        const SIZE: usize = 4 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            stream
+                                .set_write_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            break stream;
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => panic!("Expected concurrent range request: {error}"),
+                    }
+                }
+            };
+            let request = |stream: &mut std::net::TcpStream| {
+                let mut reader = std::io::BufReader::new(stream);
+                let mut lines = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    lines.push_str(&line.to_ascii_lowercase());
+                }
+                lines
+            };
+            let mut initial = accept();
+            assert!(!request(&mut initial).contains("range:"));
+            write!(initial, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"test\"\r\n\r\n", SIZE * 2).unwrap();
+            let mut first = accept();
+            let mut second = accept();
+            let mut starts = Vec::new();
+            for stream in [&mut first, &mut second] {
+                let request = request(stream);
+                assert!(request.contains("if-range: \"test\""));
+                let start = if request.contains(&format!("range: bytes=0-{}", SIZE - 1)) {
+                    0
+                } else {
+                    assert!(request.contains(&format!("range: bytes={SIZE}-{}", SIZE * 2 - 1)));
+                    SIZE
+                };
+                starts.push(start);
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {SIZE}\r\nETag: \"test\"\r\nConnection: close\r\n\r\n", start + SIZE - 1, SIZE * 2).unwrap();
+                stream
+                    .write_all(&vec![if start == 0 { b'a' } else { b'b' }; SIZE])
+                    .unwrap();
+            }
+            starts.sort_unstable();
+            assert_eq!(starts, [0, SIZE]);
+        });
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let directory = fixture_directory();
+        let store = directory.join("records");
+        let mut job = direct::Job::new(&url, directory.clone(), false, true);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+        };
+        let result = direct::download(&mut job, &store, &Default::default(), false, &controls);
+        worker.join().unwrap();
+        let bytes = std::fs::read(result.unwrap()).unwrap();
+        assert_eq!(bytes.len(), SIZE * 2);
+        assert!(bytes[..SIZE].iter().all(|byte| *byte == b'a'));
+        assert!(bytes[SIZE..].iter().all(|byte| *byte == b'b'));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

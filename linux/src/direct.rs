@@ -1,12 +1,13 @@
 use crate::{download_name, request_with_retry, safe_filename, Update};
 use reqwest::blocking::Response;
 use reqwest::header::{
-    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE, RANGE,
+    HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE,
+    RANGE,
 };
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -228,6 +229,24 @@ pub fn download(
 ) -> Result<PathBuf> {
     let _lock = job.lock(store)?;
     *job = Job::load(&job.record(store))?;
+    for attempt in 0..3 {
+        let result = download_attempt(job, store, headers, keep_both, controls);
+        if attempt == 2 || !matches!(&result, Err(error) if error.is::<NetworkInterrupted>()) {
+            return result;
+        }
+        controls.wait()?;
+        std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+    }
+    unreachable!("the final attempt returns its result")
+}
+
+fn download_attempt(
+    job: &mut Job,
+    store: &Path,
+    headers: &HeaderMap,
+    keep_both: bool,
+    controls: &Controls<'_>,
+) -> Result<PathBuf> {
     if controls.cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
     }
@@ -259,7 +278,7 @@ pub fn download(
         },
         None => None,
     };
-    let (mut response, mut file) = if let Some(response) = resumed {
+    let (response, mut file) = if let Some(response) = resumed {
         let file = existing.take().unwrap();
         check_destination(job, &job.transfer.as_ref().unwrap().name, keep_both)?;
         file.set_len(bytes)?;
@@ -327,18 +346,17 @@ pub fn download(
     };
     let transfer = job.transfer.clone().unwrap();
     let _ = controls.updates.send(Update::Name(transfer.name.clone()));
-    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(bytes))?;
-    let result = stream(
-        job,
-        store,
-        &transfer,
-        headers,
-        controls,
-        &mut response,
-        &mut file,
-        &mut bytes,
-    );
+    let result = if job.parallel && supports_parallel(&response, &transfer, bytes) {
+        drop(response);
+        parallel_stream(
+            job, store, &transfer, headers, controls, &mut file, &mut bytes,
+        )
+    } else {
+        stream(
+            job, store, &transfer, headers, controls, response, &mut file, &mut bytes,
+        )
+    };
     // Record only bytes from completed writes. Uncheckpointed bytes are discarded on recovery.
     job.checkpoint(store, &file, bytes)?;
     result?;
@@ -370,13 +388,121 @@ fn open_partial(path: &Path, transfer: &Transfer) -> io::Result<File> {
     Ok(file)
 }
 
+fn supports_parallel(response: &Response, transfer: &Transfer, bytes: u64) -> bool {
+    transfer.etag.is_some()
+        && transfer
+            .total
+            .is_some_and(|total| total - bytes >= CHECKPOINT * 2)
+        && (response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            || response
+                .headers()
+                .get(ACCEPT_RANGES)
+                .is_some_and(|header| header.as_bytes().eq_ignore_ascii_case(b"bytes")))
+}
+
+fn parallel_stream(
+    job: &mut Job,
+    store: &Path,
+    transfer: &Transfer,
+    headers: &HeaderMap,
+    controls: &Controls<'_>,
+    file: &mut File,
+    bytes: &mut u64,
+) -> Result<()> {
+    let total = transfer.total.unwrap();
+    let etag = transfer.etag.as_deref().unwrap();
+    let url = Url::parse(&transfer.url)?;
+    while *bytes < total {
+        controls.wait()?;
+        let start = *bytes;
+        let middle = start.saturating_add(CHECKPOINT).min(total);
+        let end = middle.saturating_add(CHECKPOINT).min(total);
+        let read_chunk = |start: u64, end: u64| -> Result<Vec<u8>> {
+            let response = range_response(
+                &url,
+                headers,
+                controls.cancelled,
+                etag,
+                start,
+                end - 1,
+                total,
+            )?
+            .ok_or("Server did not return the requested segment")?;
+            let mut data = Vec::with_capacity((end - start) as usize);
+            response
+                .take(end - start + 1)
+                .read_to_end(&mut data)
+                .map_err(|error| {
+                    NetworkInterrupted(format!("Could not read a download segment: {error}"))
+                })?;
+            if data.len() as u64 != end - start {
+                return Err("Server sent an incomplete or oversized segment".into());
+            }
+            Ok(data)
+        };
+        // Keep memory bounded and only checkpoint contiguous batches.
+        let chunks = std::thread::scope(|scope| {
+            let second = (middle < end).then(|| scope.spawn(|| read_chunk(middle, end).ok()));
+            let first = read_chunk(start, middle).ok();
+            let second = second.map_or(Some(Vec::new()), |worker| worker.join().ok().flatten());
+            first.zip(second)
+        });
+        let Some((first, second)) = chunks else {
+            controls.wait()?;
+            let response = if start == 0 {
+                let response = request_with_retry(&url, headers, controls.cancelled)?;
+                if response.url() != &url
+                    || response.status() != reqwest::StatusCode::OK
+                    || strong_etag(&response).as_deref() != Some(etag)
+                    || response.content_length() != Some(total)
+                {
+                    return Err("The remote file changed while downloading".into());
+                }
+                response
+            } else {
+                range_response(
+                    &url,
+                    headers,
+                    controls.cancelled,
+                    etag,
+                    start,
+                    total - 1,
+                    total,
+                )?
+                .ok_or("Server did not provide a safe matching range after a segment failed")?
+            };
+            return stream(
+                job, store, transfer, headers, controls, response, file, bytes,
+            );
+        };
+        controls.wait()?;
+        file.write_all(&first)?;
+        file.write_all(&second)?;
+        *bytes = end;
+        job.checkpoint(store, file, *bytes)?;
+        controls.progress(*bytes, Some(total));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct NetworkInterrupted(String);
+
+impl std::fmt::Display for NetworkInterrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for NetworkInterrupted {}
+
 fn stream(
     job: &mut Job,
     store: &Path,
     transfer: &Transfer,
     headers: &HeaderMap,
     controls: &Controls<'_>,
-    response: &mut Response,
+    mut response: Response,
     file: &mut File,
     bytes: &mut u64,
 ) -> Result<()> {
@@ -407,7 +533,7 @@ fn stream(
         if let (Some(total), Some(etag)) = (transfer.total, transfer.etag.as_deref()) {
             if *bytes > 0 && *bytes < total && recovery_attempts < 2 {
                 recovery_attempts += 1;
-                *response = range_response(
+                response = range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
                     controls.cancelled,
@@ -421,10 +547,16 @@ fn stream(
             }
         }
         return match read {
-            Err(error) => Err(format!(
-                "Network interrupted while reading the file ({bytes} bytes saved): {error}"
-            )
-            .into()),
+            Err(error)
+                if error.kind() == io::ErrorKind::TimedOut
+                    || error.kind() == io::ErrorKind::ConnectionReset =>
+            {
+                Err(NetworkInterrupted(format!(
+                    "Network interrupted while reading the file ({bytes} bytes saved): {error}"
+                ))
+                .into())
+            }
+            Err(error) => Err(format!("Incomplete download after {bytes} bytes: {error}").into()),
             Ok(_) => Err(format!(
                 "Incomplete download: received {bytes} of {} bytes",
                 transfer.total.unwrap()
