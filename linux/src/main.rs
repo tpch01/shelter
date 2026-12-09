@@ -572,7 +572,7 @@ fn download(
         .headers()
         .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|value| value.to_str().ok());
-    let name = download_name(response.url(), disposition)?;
+    let name = download_name(response.url(), disposition);
     let path = directory.join(&name);
     if path.exists() {
         return Err("A file with this name already exists".into());
@@ -710,39 +710,65 @@ fn request_with_retry(
     unreachable!("the last request returns a result")
 }
 
-fn download_name(url: &url::Url, disposition: Option<&str>) -> Result<String, &'static str> {
-    let header_name = disposition.and_then(|header| {
-        header.split(';').skip(1).find_map(|parameter| {
-            let (key, value) = parameter.trim().split_once('=')?;
-            if key.trim().eq_ignore_ascii_case("filename") {
-                Some(value.trim().trim_matches('"').to_owned())
-            } else {
-                None
+fn safe_filename(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 240
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+fn download_name(url: &url::Url, disposition: Option<&str>) -> String {
+    let mut plain = None;
+    let mut extended = None;
+    if let Some(header) = disposition {
+        let mut quoted = false;
+        let mut escaped = false;
+        let parts = header.split(|character| {
+            if escaped {
+                escaped = false;
+            } else if quoted && character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = !quoted;
+            } else if !quoted && character == ';' {
+                return true;
             }
+            false
+        });
+        for (key, value) in parts.skip(1).filter_map(|part| part.trim().split_once('=')) {
+            let value = value.trim();
+            if key.trim().eq_ignore_ascii_case("filename*") {
+                let mut fields = value.splitn(3, '\'');
+                if let (Some(charset), Some(_), Some(encoded)) =
+                    (fields.next(), fields.next(), fields.next())
+                {
+                    let decoded = percent_encoding::percent_decode_str(encoded);
+                    extended = if charset.eq_ignore_ascii_case("UTF-8") {
+                        decoded.decode_utf8().ok().map(|value| value.into_owned())
+                    } else if charset.eq_ignore_ascii_case("ISO-8859-1") {
+                        Some(decoded.map(char::from).collect())
+                    } else {
+                        None
+                    };
+                }
+            } else if key.trim().eq_ignore_ascii_case("filename") {
+                plain = Some(value.trim_matches('"').to_owned());
+            }
+        }
+    }
+    extended
+        .filter(|name| safe_filename(name))
+        .or_else(|| plain.filter(|name| safe_filename(name)))
+        .or_else(|| {
+            let segment = url.path_segments()?.next_back()?;
+            let name = percent_encoding::percent_decode_str(segment)
+                .decode_utf8()
+                .ok()?;
+            safe_filename(&name).then(|| name.into_owned())
         })
-    });
-    let url_name = || {
-        url.path_segments()
-            .and_then(|mut segments| segments.next_back())
-            .and_then(|name| {
-                percent_encoding::percent_decode_str(name)
-                    .decode_utf8()
-                    .ok()
-            })
-            .map(|name| name.into_owned())
-    };
-    let valid = |name: &String| {
-        !name.is_empty()
-            && name != "."
-            && name != ".."
-            && !name.contains('/')
-            && !name.contains('\\')
-            && !name.chars().any(char::is_control)
-    };
-    header_name
-        .filter(&valid)
-        .or_else(|| url_name().filter(valid))
-        .ok_or("The server did not provide a usable filename")
+        .unwrap_or_else(|| "download".into())
 }
 
 fn parse_request_headers(input: &str) -> Result<reqwest::header::HeaderMap, String> {
@@ -790,17 +816,22 @@ mod tests {
     #[test]
     fn chooses_safe_download_names() {
         let url = url::Url::parse("https://example.test/folder/hello%20world.zip").unwrap();
-        assert_eq!(download_name(&url, None).unwrap(), "hello world.zip");
+        assert_eq!(download_name(&url, None), "hello world.zip");
         assert_eq!(
-            download_name(&url, Some("attachment; filename=\"report.pdf\"")).unwrap(),
+            download_name(&url, Some("attachment; filename=\"report.pdf\"")),
             "report.pdf"
         );
         assert_eq!(
-            download_name(&url, Some("attachment; filename=\"../unsafe\"")).unwrap(),
+            download_name(&url, Some("attachment; filename=\"../unsafe\"")),
             "hello world.zip"
         );
         let bad = url::Url::parse("https://example.test/%2F").unwrap();
-        assert!(download_name(&bad, None).is_err());
+        assert_eq!(download_name(&bad, None), "download");
+        let disposition =
+            "attachment; filename=\"fallback; name.txt\"; filename*=UTF-8''caf%C3%A9.txt";
+        assert_eq!(download_name(&url, Some(disposition)), "café.txt");
+        let root = url::Url::parse("https://example.test/").unwrap();
+        assert_eq!(download_name(&root, None), "download");
     }
 
     #[test]
