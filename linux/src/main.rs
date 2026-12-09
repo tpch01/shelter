@@ -12,10 +12,19 @@ use std::sync::{
 };
 use std::time::Duration;
 
-const APP_ID: &str = "co.hapy.Harbor.Linux";
+const APP_ID: &str = "io.github.tpch01.Shelter";
 
 fn main() -> glib::ExitCode {
+    gtk::gio::resources_register_include!("shelter.gresource").expect("embedded Shelter resources");
+    glib::set_application_name("Shelter");
     let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(|_| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::IconTheme::for_display(&display)
+                .add_resource_path("/io/github/tpch01/Shelter/icons");
+        }
+        gtk::Window::set_default_icon_name(APP_ID);
+    });
     app.connect_activate(build_ui);
     app.run()
 }

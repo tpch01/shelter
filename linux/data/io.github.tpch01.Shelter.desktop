@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Shelter
+GenericName=Download Manager
+Comment=Manage and resume file downloads
+Exec=shelter
+Icon=io.github.tpch01.Shelter
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;
+StartupNotify=true

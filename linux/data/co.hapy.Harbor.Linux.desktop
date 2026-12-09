@@ -1,8 +1,0 @@
-[Desktop Entry]
-Name=Harbor
-Comment=Download files
-Exec=harbor-linux
-Icon=folder-download
-Terminal=false
-Type=Application
-Categories=Network;FileTransfer;

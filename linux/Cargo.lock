@@ -509,20 +509,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "harbor-linux"
-version = "0.1.0"
-dependencies = [
- "gtk4",
- "libadwaita",
- "libc",
- "percent-encoding",
- "reqwest",
- "serde",
- "serde_json",
- "url",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1206,6 +1192,20 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "shelter"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "libadwaita",
+ "libc",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

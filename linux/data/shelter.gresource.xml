@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/tpch01/Shelter/icons">
+    <file alias="256x256/apps/io.github.tpch01.Shelter.png">icons/io.github.tpch01.Shelter.png</file>
+  </gresource>
+</gresources>

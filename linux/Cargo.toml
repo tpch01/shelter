@@ -1,5 +1,5 @@
 [package]
-name = "harbor-linux"
+name = "shelter"
 version = "0.1.0"
 edition = "2021"
 
