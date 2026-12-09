@@ -514,6 +514,7 @@ version = "0.1.0"
 dependencies = [
  "gtk4",
  "libadwaita",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

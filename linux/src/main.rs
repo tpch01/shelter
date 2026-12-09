@@ -524,16 +524,16 @@ fn download(
     cancelled: &AtomicBool,
     paused: &(Mutex<bool>, Condvar),
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let name = url
-        .path_segments()
-        .and_then(|mut parts| parts.next_back())
-        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
-        .ok_or("The URL must end in a filename")?;
-    let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         return Err("Unexpected partial response for a new download".into());
     }
+    let disposition = response
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok());
+    let name = download_name(response.url(), disposition)?;
+    let path = directory.join(name);
     let total = response.content_length();
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
@@ -572,6 +572,41 @@ fn download(
     Ok(path.display().to_string())
 }
 
+fn download_name(url: &url::Url, disposition: Option<&str>) -> Result<String, &'static str> {
+    let header_name = disposition.and_then(|header| {
+        header.split(';').skip(1).find_map(|parameter| {
+            let (key, value) = parameter.trim().split_once('=')?;
+            if key.trim().eq_ignore_ascii_case("filename") {
+                Some(value.trim().trim_matches('"').to_owned())
+            } else {
+                None
+            }
+        })
+    });
+    let url_name = || {
+        url.path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .and_then(|name| {
+                percent_encoding::percent_decode_str(name)
+                    .decode_utf8()
+                    .ok()
+            })
+            .map(|name| name.into_owned())
+    };
+    let valid = |name: &String| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.chars().any(char::is_control)
+    };
+    header_name
+        .filter(&valid)
+        .or_else(|| url_name().filter(valid))
+        .ok_or("The server did not provide a usable filename")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +621,22 @@ mod tests {
         assert_eq!(estimate_remaining(0, 100, 10.0), None);
         assert_eq!(estimate_remaining(100, 100, 10.0), None);
         assert_eq!(estimate_remaining(10, 100, 0.0), None);
+    }
+
+    #[test]
+    fn chooses_safe_download_names() {
+        let url = url::Url::parse("https://example.test/folder/hello%20world.zip").unwrap();
+        assert_eq!(download_name(&url, None).unwrap(), "hello world.zip");
+        assert_eq!(
+            download_name(&url, Some("attachment; filename=\"report.pdf\"")).unwrap(),
+            "report.pdf"
+        );
+        assert_eq!(
+            download_name(&url, Some("attachment; filename=\"../unsafe\"")).unwrap(),
+            "hello world.zip"
+        );
+        let bad = url::Url::parse("https://example.test/%2F").unwrap();
+        assert!(download_name(&bad, None).is_err());
     }
 
     fn run_download(
