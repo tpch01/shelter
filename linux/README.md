@@ -37,16 +37,15 @@ Dates are shown when they were recorded.
 
 The sidebar stays visible at every window size. Use the magnifying glass in
 its header to show or hide the search field, or press Esc to close it. The
-other header button opens the download actions menu. Use the sidebar to
-switch between download states or filter by tag. Details and preferences
-are at the bottom.
+other header button opens the menu with download actions and preferences.
+Use the sidebar to switch between download states.
 Select a download to open its details on the right. Copy the original link
 or edit tags from the panel. Activity shows the creation, first recorded start,
 and completion times when available. The details appear over the table in
-narrow windows. Select several downloads and
-open Details to inspect them as a group. Right-click a row or press
+narrow windows. Select several downloads and use **Detalles de la selección**
+in the menu to inspect them as a group. Right-click a row or press
 **Shift+F10** for its actions. In the download actions menu, **Edit Selected
-Tags** adds or removes tags in a batch. **Manage Tags** renames or removes
+Tags** adds or removes tags in a batch. **Gestionar etiquetas** renames or removes
 tags throughout the list.
 
 Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
