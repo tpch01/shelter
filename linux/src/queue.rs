@@ -227,6 +227,7 @@ type RowAction = Box<dyn Fn(&Rc<Queue>, &adw::ActionRow)>;
 pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
+    table_metadata: gtk::Box,
     details_split: glib::WeakRef<adw::OverlaySplitView>,
     details: Rc<ui::DetailsPane>,
     settings_path: PathBuf,
@@ -247,6 +248,7 @@ impl Queue {
         Rc::new(Self {
             list: library.list.downgrade(),
             stack: library.stack.downgrade(),
+            table_metadata: library.table_metadata.clone(),
             details_split: library.details_split.downgrade(),
             details: library.details.clone(),
             settings_path,
@@ -844,7 +846,6 @@ impl Queue {
     }
 
     fn make_columns(self: &Rc<Self>, row: &adw::ActionRow) -> ui::RowColumns {
-        let columns = ui::RowColumns::new(row);
         let more = ui::icon_button("view-more-symbolic", "Download Row Actions");
         more.add_css_class("flat");
         let queue = Rc::downgrade(self);
@@ -857,8 +858,7 @@ impl Queue {
                 }
             }
         ));
-        columns.actions.append(&more);
-        columns
+        ui::RowColumns::new(row, &self.table_metadata, &more)
     }
 
     fn attach_open(self: &Rc<Self>, columns: &ui::RowColumns, entry: &history::HistoryEntry) {
@@ -1004,7 +1004,10 @@ impl Queue {
         library.list.connect_selected_rows_changed(glib::clone!(
             #[weak(rename_to = queue)]
             self,
-            move |_| queue.update_details()
+            move |_| {
+                queue.update_details();
+                queue.details.reset_scroll();
+            }
         ));
         self.details.close.connect_clicked(glib::clone!(
             #[weak]
