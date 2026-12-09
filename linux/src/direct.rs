@@ -1,0 +1,582 @@
+use crate::{download_name, request_with_retry, safe_filename, Update};
+use reqwest::blocking::Response;
+use reqwest::header::{
+    HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE, RANGE,
+};
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
+    Condvar, Mutex,
+};
+use url::Url;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const CHECKPOINT: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Job {
+    id: String,
+    source: String,
+    stage: Option<String>,
+    pub directory: PathBuf,
+    pub needs_headers: bool,
+    pub parallel: bool,
+    transfer: Option<Transfer>,
+    publication: Option<Publication>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Transfer {
+    url: String,
+    name: String,
+    total: Option<u64>,
+    etag: Option<String>,
+    committed: u64,
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Publication {
+    name: String,
+    length: u64,
+}
+
+pub struct Conflict(pub String);
+
+impl std::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "A file named {} already exists", self.0)
+    }
+}
+impl Error for Conflict {}
+
+impl Job {
+    pub fn new(url: &Url, directory: PathBuf, needs_headers: bool, parallel: bool) -> Self {
+        Self {
+            id: gtk::glib::uuid_string_random().to_string(),
+            source: url.to_string(),
+            stage: None,
+            directory,
+            needs_headers,
+            parallel,
+            transfer: None,
+            publication: None,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.transfer
+            .as_ref()
+            .map(|transfer| transfer.name.clone())
+            .unwrap_or_else(|| {
+                download_name(&Url::parse(&self.source).expect("validated source"), None)
+            })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn partial(&self) -> PathBuf {
+        self.directory.join(format!(
+            ".shelter-{}.part",
+            self.stage.as_deref().unwrap_or(&self.id)
+        ))
+    }
+
+    fn record(&self, store: &Path) -> PathBuf {
+        store.join(format!("{}.json", self.id))
+    }
+
+    pub fn save(&self, store: &Path) -> io::Result<()> {
+        fs::create_dir_all(store)?;
+        let record = self.record(store);
+        let temporary = record.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        serde_json::to_writer(&mut file, self).map_err(io::Error::other)?;
+        file.sync_all()?;
+        fs::rename(temporary, record)?;
+        File::open(store)?.sync_all()
+    }
+
+    fn lock(&self, store: &Path) -> io::Result<File> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(self.record(store).with_extension("lock"))?;
+        // Closing the descriptor releases the lock, including after process termination.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(lock)
+    }
+
+    pub fn forget(&self, store: &Path) -> io::Result<()> {
+        let _lock = self.lock(store)?;
+        fs::remove_file(self.record(store))?;
+        fs::remove_file(self.record(store).with_extension("lock"))?;
+        File::open(store)?.sync_all()
+    }
+
+    pub fn load_all(store: &Path) -> io::Result<Vec<io::Result<Self>>> {
+        let entries = match fs::read_dir(store) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut jobs = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                jobs.push(Self::load(&path));
+            }
+        }
+        Ok(jobs)
+    }
+
+    fn load(path: &Path) -> io::Result<Self> {
+        let job: Self = serde_json::from_reader(File::open(path)?).map_err(io::Error::other)?;
+        if !gtk::glib::uuid_string_is_valid(&job.id)
+            || job
+                .stage
+                .as_ref()
+                .is_some_and(|stage| !gtk::glib::uuid_string_is_valid(stage))
+            || path.file_stem().and_then(|name| name.to_str()) != Some(job.id())
+            || !job.directory.is_absolute()
+            || !Url::parse(&job.source).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            || job
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| !safe_filename(&transfer.name))
+            || job.publication.as_ref().is_some_and(|publication| {
+                !safe_filename(&publication.name) || job.transfer.is_none()
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid download recovery record",
+            ));
+        }
+        Ok(job)
+    }
+
+    fn checkpoint(&mut self, store: &Path, file: &File, bytes: u64) -> Result<()> {
+        file.sync_all()?;
+        self.transfer.as_mut().unwrap().committed = bytes;
+        self.save(store)?;
+        Ok(())
+    }
+}
+
+pub fn store_path() -> PathBuf {
+    gtk::glib::user_data_dir().join("shelter").join("transfers")
+}
+
+pub struct Controls<'a> {
+    pub cancelled: &'a AtomicBool,
+    pub paused: &'a (Mutex<bool>, Condvar),
+    pub updates: &'a Sender<Update>,
+}
+
+impl Controls<'_> {
+    fn wait(&self) -> Result<()> {
+        let (lock, wake) = self.paused;
+        let mut paused = lock.lock().unwrap();
+        while *paused && !self.cancelled.load(Ordering::Relaxed) {
+            paused = wake.wait(paused).unwrap();
+        }
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
+        Ok(())
+    }
+
+    fn progress(&self, bytes: u64, total: Option<u64>) {
+        let _ = self.updates.send(Update::Progress(bytes, total));
+    }
+}
+
+pub fn download(
+    job: &mut Job,
+    store: &Path,
+    headers: &HeaderMap,
+    keep_both: bool,
+    controls: &Controls<'_>,
+) -> Result<PathBuf> {
+    let _lock = job.lock(store)?;
+    *job = Job::load(&job.record(store))?;
+    if controls.cancelled.load(Ordering::Relaxed) {
+        return Err("Download cancelled".into());
+    }
+    if job.publication.is_some() {
+        return publish(job, store, keep_both);
+    }
+    let source = Url::parse(&job.source)?;
+    let partial = job.partial();
+    let mut existing = match &job.transfer {
+        Some(transfer) => Some(open_partial(&partial, transfer)?),
+        None => None,
+    };
+    let mut bytes = job
+        .transfer
+        .as_ref()
+        .map_or(0, |transfer| transfer.committed);
+    let resumed = match &job.transfer {
+        Some(transfer) => match (transfer.total, transfer.etag.as_deref()) {
+            (Some(total), Some(etag)) if bytes > 0 && bytes < total => range_response(
+                &Url::parse(&transfer.url)?,
+                headers,
+                controls.cancelled,
+                etag,
+                bytes,
+                total - 1,
+                total,
+            )?,
+            _ => None,
+        },
+        None => None,
+    };
+    let (mut response, mut file) = if let Some(response) = resumed {
+        let file = existing.take().unwrap();
+        check_destination(job, &job.transfer.as_ref().unwrap().name, keep_both)?;
+        file.set_len(bytes)?;
+        controls.progress(bytes, job.transfer.as_ref().unwrap().total);
+        (response, file)
+    } else {
+        let response = request_with_retry(&source, headers, controls.cancelled)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(format!(
+                "Unexpected HTTP status for a full download: {}",
+                response.status()
+            )
+            .into());
+        }
+        let name = download_name(
+            response.url(),
+            response
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok()),
+        );
+        let _ = controls.updates.send(Update::Name(name.clone()));
+        check_destination(job, &name, keep_both)?;
+        let file = match existing {
+            Some(file) => file,
+            None => {
+                let file = match OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&partial)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        // A close before the first checkpoint can leave an unclaimed empty stage file.
+                        // Keep it intact and reserve another pathname.
+                        job.stage = Some(gtk::glib::uuid_string_random().to_string());
+                        job.save(store)?;
+                        OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .open(job.partial())?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                File::open(&job.directory)?.sync_all()?;
+                file
+            }
+        };
+        let info = file.metadata()?;
+        job.transfer = Some(Transfer {
+            url: response.url().to_string(),
+            name,
+            total: response.content_length(),
+            etag: strong_etag(&response),
+            committed: 0,
+            device: info.dev(),
+            inode: info.ino(),
+        });
+        job.save(store)?;
+        file.set_len(0)?;
+        bytes = 0;
+        (response, file)
+    };
+    let transfer = job.transfer.clone().unwrap();
+    let _ = controls.updates.send(Update::Name(transfer.name.clone()));
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(bytes))?;
+    let result = stream(
+        job,
+        store,
+        &transfer,
+        headers,
+        controls,
+        &mut response,
+        &mut file,
+        &mut bytes,
+    );
+    // Record only bytes from completed writes. Uncheckpointed bytes are discarded on recovery.
+    job.checkpoint(store, &file, bytes)?;
+    result?;
+    controls.wait()?;
+    job.publication = Some(Publication {
+        name: transfer.name,
+        length: bytes,
+    });
+    job.save(store)?;
+    publish(job, store, keep_both)
+}
+
+fn open_partial(path: &Path, transfer: &Transfer) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file()
+        || info.dev() != transfer.device
+        || info.ino() != transfer.inode
+        || info.len() < transfer.committed
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The partial file was changed or replaced",
+        ));
+    }
+    Ok(file)
+}
+
+fn stream(
+    job: &mut Job,
+    store: &Path,
+    transfer: &Transfer,
+    headers: &HeaderMap,
+    controls: &Controls<'_>,
+    response: &mut Response,
+    file: &mut File,
+    bytes: &mut u64,
+) -> Result<()> {
+    let mut buffer = [0; 64 * 1024];
+    let mut recovery_attempts = 0;
+    loop {
+        controls.wait()?;
+        let read = response.read(&mut buffer);
+        match read {
+            Ok(0) if transfer.total.is_none_or(|expected| *bytes == expected) => return Ok(()),
+            Ok(count) if count != 0 => {
+                if transfer
+                    .total
+                    .is_some_and(|expected| expected.saturating_sub(*bytes) < count as u64)
+                {
+                    return Err("Server sent more bytes than declared".into());
+                }
+                file.write_all(&buffer[..count])?;
+                *bytes += count as u64;
+                if *bytes - job.transfer.as_ref().unwrap().committed >= CHECKPOINT {
+                    job.checkpoint(store, file, *bytes)?;
+                }
+                controls.progress(*bytes, transfer.total);
+                continue;
+            }
+            _ => {}
+        }
+        if let (Some(total), Some(etag)) = (transfer.total, transfer.etag.as_deref()) {
+            if *bytes > 0 && *bytes < total && recovery_attempts < 2 {
+                recovery_attempts += 1;
+                *response = range_response(
+                    &Url::parse(&transfer.url)?,
+                    headers,
+                    controls.cancelled,
+                    etag,
+                    *bytes,
+                    total - 1,
+                    total,
+                )?
+                .ok_or("Server did not provide a safe matching range for resumption")?;
+                continue;
+            }
+        }
+        return match read {
+            Err(error) => Err(format!(
+                "Network interrupted while reading the file ({bytes} bytes saved): {error}"
+            )
+            .into()),
+            Ok(_) => Err(format!(
+                "Incomplete download: received {bytes} of {} bytes",
+                transfer.total.unwrap()
+            )
+            .into()),
+        };
+    }
+}
+
+fn strong_etag(response: &Response) -> Option<String> {
+    let etag = response.headers().get(ETAG)?.to_str().ok()?;
+    let opaque = etag.strip_prefix('"')?.strip_suffix('"')?;
+    (!opaque.contains('"')).then(|| etag.to_owned())
+}
+
+fn range_response(
+    url: &Url,
+    headers: &HeaderMap,
+    cancelled: &AtomicBool,
+    etag: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> Result<Option<Response>> {
+    let mut headers = headers.clone();
+    headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
+    headers.insert(IF_RANGE, HeaderValue::from_str(etag)?);
+    let response = request_with_retry(url, &headers, cancelled)?;
+    let expected_range = format!("bytes {start}-{end}/{total}");
+    let valid = response.url() == url
+        && response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        && response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            == Some(&expected_range)
+        && strong_etag(&response).as_deref() == Some(etag)
+        && response.content_length() == Some(end - start + 1);
+    Ok(valid.then_some(response))
+}
+
+fn check_destination(job: &Job, name: &str, keep_both: bool) -> Result<()> {
+    if !keep_both && job.directory.join(name).symlink_metadata().is_ok() {
+        return Err(Conflict(name.into()).into());
+    }
+    Ok(())
+}
+
+fn publish(job: &mut Job, store: &Path, keep_both: bool) -> Result<PathBuf> {
+    let partial = job.partial();
+    let publication = job.publication.clone().unwrap();
+    let transfer = job.transfer.as_ref().unwrap();
+    let recorded_destination = job.directory.join(&publication.name);
+    // Recognize a rename that completed just before Shelter closed.
+    if recorded_destination.symlink_metadata().is_ok_and(|meta| {
+        meta.is_file()
+            && meta.dev() == transfer.device
+            && meta.ino() == transfer.inode
+            && meta.len() == publication.length
+    }) {
+        if fs::symlink_metadata(&partial)
+            .is_ok_and(|meta| meta.dev() == transfer.device && meta.ino() == transfer.inode)
+        {
+            fs::remove_file(&partial)?;
+        }
+        File::open(&job.directory)?.sync_all()?;
+        return Ok(recorded_destination);
+    }
+    if open_partial(&partial, transfer)?.metadata()?.len() != publication.length {
+        return Err("The completed partial file changed size before publication".into());
+    }
+    let original = transfer.name.clone();
+    let mut number = 0;
+    loop {
+        let name = if number == 0 {
+            original.clone()
+        } else {
+            numbered_name(&original, number)
+        };
+        let destination = job.directory.join(&name);
+        job.publication.as_mut().unwrap().name = name.clone();
+        job.save(store)?;
+        match move_exclusive(&partial, &destination) {
+            Ok(()) => {
+                File::open(&job.directory)?.sync_all()?;
+                return Ok(destination);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !keep_both {
+                    return Err(Conflict(name).into());
+                }
+                number += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn numbered_name(name: &str, number: u64) -> String {
+    let path = Path::new(name);
+    match (
+        path.file_stem().and_then(|part| part.to_str()),
+        path.extension().and_then(|part| part.to_str()),
+    ) {
+        (Some(stem), Some(extension)) => format!("{stem} ({number}).{extension}"),
+        _ => format!("{name} ({number})"),
+    }
+}
+
+fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let source = CString::new(from.as_os_str().as_bytes())?;
+    let destination = CString::new(to.as_os_str().as_bytes())?;
+    // Both C strings live for the duration of the system call.
+    #[cfg(target_os = "macos")]
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+    ) {
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)?;
+        return Ok(());
+    }
+    Err(error)
+}
+
+pub fn error_message(error: &(dyn Error + 'static)) -> String {
+    if let Some(disk) = error.downcast_ref::<io::Error>() {
+        return match (disk.kind(), disk.raw_os_error()) {
+            (_, Some(libc::ENOSPC | libc::EDQUOT)) => format!("Not enough disk space: {disk}"),
+            (io::ErrorKind::PermissionDenied, _) => {
+                format!("Permission denied writing download data: {disk}")
+            }
+            _ => format!("Download storage error: {disk}"),
+        };
+    }
+    error.to_string()
+}

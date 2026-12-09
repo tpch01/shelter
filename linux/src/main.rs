@@ -1,4 +1,5 @@
 use adw::prelude::*;
+mod direct;
 mod history;
 use gtk::glib;
 use std::io::{Read, Write};
@@ -19,6 +20,10 @@ fn main() -> glib::ExitCode {
 }
 
 fn build_ui(app: &adw::Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
@@ -93,7 +98,13 @@ fn build_ui(app: &adw::Application) {
                 .map(|text| text.to_string())
                 .unwrap_or_default();
             let matches_status = match selected_filter.selected() {
-                1 => item.widget_name() != "shelter-history",
+                1 => {
+                    matches!(
+                        item.widget_name().as_str(),
+                        "shelter-active" | "shelter-retry"
+                    ) && !status.starts_with("Failed:")
+                        && !status.starts_with("Cancelled")
+                }
                 2 => status.starts_with("Saved to "),
                 3 => status.starts_with("Failed:") || status.starts_with("Cancelled"),
                 _ => true,
@@ -159,6 +170,34 @@ fn build_ui(app: &adw::Application) {
             }
         }
     ));
+    match direct::Job::load_all(&direct::store_path()) {
+        Ok(jobs) => {
+            for job in jobs {
+                match job {
+                    Ok(job) => {
+                        let row = adw::ActionRow::builder()
+                            .title(job.name())
+                            .subtitle("Interrupted · ready to resume")
+                            .build();
+                        row.set_widget_name("shelter-retry");
+                        add_retry_button(&row, &list, job, false);
+                        list.append(&row);
+                        stack.set_visible_child_name("downloads");
+                    }
+                    Err(error) => report_error(
+                        window.upcast_ref(),
+                        "Could not read a download recovery record",
+                        &error.to_string(),
+                    ),
+                }
+            }
+        }
+        Err(error) => report_error(
+            window.upcast_ref(),
+            "Could not load interrupted downloads",
+            &error.to_string(),
+        ),
+    }
     let clear = gtk::Button::builder()
         .icon_name("edit-clear-all-symbolic")
         .tooltip_text("Clear download history")
@@ -292,13 +331,18 @@ fn build_ui(app: &adw::Application) {
                                             if let Some(folder) =
                                                 chooser.file().and_then(|file| file.path())
                                             {
-                                                start_download(
-                                                    url.clone(),
+                                                let job = direct::Job::new(
+                                                    &url,
                                                     folder,
+                                                    !parsed_headers.is_empty(),
+                                                    false,
+                                                );
+                                                queue_download(
+                                                    job,
                                                     parsed_headers.clone(),
                                                     &list,
+                                                    &stack,
                                                 );
-                                                stack.set_visible_child_name("downloads");
                                             }
                                         }
                                         chooser.destroy();
@@ -323,26 +367,46 @@ fn build_ui(app: &adw::Application) {
 }
 
 enum Update {
+    Name(String),
     Progress(u64, Option<u64>),
-    Finished(Result<String, String>),
-    Cancelled,
+    Finished(direct::Job, Result<PathBuf, AttemptError>),
+}
+
+struct AttemptError {
+    message: String,
+    conflict: bool,
+    cancelled: bool,
+}
+
+fn queue_download(
+    job: direct::Job,
+    headers: reqwest::header::HeaderMap,
+    list: &gtk::ListBox,
+    stack: &gtk::Stack,
+) {
+    match job.save(&direct::store_path()) {
+        Ok(()) => start_download(job, headers, false, list),
+        Err(error) => list.append(
+            &adw::ActionRow::builder()
+                .title(job.name())
+                .subtitle(format!("Failed: {}", direct::error_message(&error)))
+                .build(),
+        ),
+    }
+    stack.set_visible_child_name("downloads");
 }
 
 fn start_download(
-    url: url::Url,
-    directory: PathBuf,
+    mut job: direct::Job,
     headers: reqwest::header::HeaderMap,
+    keep_both: bool,
     list: &gtk::ListBox,
 ) {
-    let name = url
-        .path_segments()
-        .and_then(|mut parts| parts.next_back())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(url.as_str());
     let row = adw::ActionRow::builder()
-        .title(name)
+        .title(job.name())
         .subtitle("Starting…")
         .build();
+    row.set_widget_name("shelter-active");
     let progress = gtk::ProgressBar::builder()
         .width_request(180)
         .valign(gtk::Align::Center)
@@ -405,25 +469,29 @@ fn start_download(
     let worker_paused = paused.clone();
     let worker_cancelled = cancelled.clone();
     std::thread::spawn(move || {
-        let result = download(
-            &url,
-            directory,
-            &headers,
-            &sender,
-            &worker_cancelled,
-            &worker_paused,
-        )
-        .map_err(|error| error.to_string());
-        let update = if worker_cancelled.load(Ordering::Relaxed) && result.is_err() {
-            Update::Cancelled
-        } else {
-            Update::Finished(result)
+        let controls = direct::Controls {
+            updates: &sender,
+            cancelled: &worker_cancelled,
+            paused: &worker_paused,
         };
-        let _ = sender.send(update);
+        let result = direct::download(
+            &mut job,
+            &direct::store_path(),
+            &headers,
+            keep_both,
+            &controls,
+        )
+        .map_err(|error| AttemptError {
+            message: direct::error_message(error.as_ref()),
+            conflict: error.is::<direct::Conflict>(),
+            cancelled: worker_cancelled.load(Ordering::Relaxed),
+        });
+        let _ = sender.send(Update::Finished(job, result));
     });
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(update) = receiver.try_recv() {
             match update {
+                Update::Name(name) => row.set_title(&name),
                 Update::Progress(bytes, total) => {
                     if cancelled.load(Ordering::Relaxed) || *paused.0.lock().unwrap() {
                         continue;
@@ -455,37 +523,158 @@ fn start_download(
                         progress.pulse();
                     }
                 }
-                Update::Finished(result) => {
+                Update::Finished(job, result) => {
                     cancel.set_visible(false);
                     pause.set_visible(false);
+                    let Some(list) = filter_list.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
                     match result {
                         Ok(path) => {
                             progress.set_fraction(1.0);
-                            row.set_subtitle(&format!("Saved to {path}"));
-                            add_open_button(&row, PathBuf::from(path));
+                            row.set_subtitle(&format!("Saved to {}", path.display()));
+                            add_open_button(&row, path);
+                            if record_history(&row, Some(job.id())) {
+                                if let Err(error) = job.forget(&direct::store_path()) {
+                                    row.set_subtitle(&format!(
+                                        "{} · Could not finish saving recovery state: {error}",
+                                        row.subtitle().unwrap_or_default()
+                                    ));
+                                }
+                            }
                         }
-                        Err(error) => row.set_subtitle(&format!("Failed: {error}")),
+                        Err(error) => {
+                            let status = if error.cancelled {
+                                "Cancelled"
+                            } else {
+                                "Failed:"
+                            };
+                            row.set_subtitle(&format!(
+                                "{status} {}",
+                                if error.cancelled {
+                                    "· use Retry to try again"
+                                } else {
+                                    &error.message
+                                }
+                            ));
+                            row.set_widget_name("shelter-retry");
+                            add_retry_button(&row, &list, job, error.conflict);
+                        }
                     }
-                    record_history(&row);
-                    if let Some(list) = filter_list.upgrade() {
-                        list.invalidate_filter();
-                    }
-                    return glib::ControlFlow::Break;
-                }
-                Update::Cancelled => {
-                    cancel.set_visible(false);
-                    pause.set_visible(false);
-                    row.set_subtitle("Cancelled · a partial file may have been retained");
-                    record_history(&row);
-                    if let Some(list) = filter_list.upgrade() {
-                        list.invalidate_filter();
-                    }
+                    list.invalidate_filter();
                     return glib::ControlFlow::Break;
                 }
             }
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn report_error(window: &gtk::Window, title: &str, detail: &str) {
+    let dialog = gtk::MessageDialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .message_type(gtk::MessageType::Error)
+        .buttons(gtk::ButtonsType::Close)
+        .text(title)
+        .secondary_text(detail)
+        .build();
+    dialog.connect_response(|dialog, _| dialog.close());
+    dialog.present();
+}
+
+fn add_retry_button(row: &adw::ActionRow, list: &gtk::ListBox, job: direct::Job, conflict: bool) {
+    let label = if conflict { "Keep Both…" } else { "Retry" };
+    let button = gtk::Button::with_label(label);
+    button.set_valign(gtk::Align::Center);
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        #[weak]
+        list,
+        move |_| {
+            if !conflict && !job.needs_headers {
+                list.remove(&row);
+                start_download(job.clone(), Default::default(), false, &list);
+                return;
+            }
+            let Some(window) = row.root().and_downcast::<gtk::Window>() else {
+                return;
+            };
+            let title = if conflict {
+                "Keep Both Files?"
+            } else {
+                "Retry Download"
+            };
+            let dialog = gtk::Dialog::builder()
+                .title(title)
+                .transient_for(&window)
+                .modal(true)
+                .build();
+            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+            dialog.add_button(
+                if conflict { "Keep Both" } else { "Retry" },
+                gtk::ResponseType::Accept,
+            );
+            let content = dialog.content_area();
+            content.set_spacing(12);
+            content.set_margin_start(18);
+            content.set_margin_end(18);
+            if conflict {
+                content.append(&gtk::Label::new(Some(
+                    "Shelter will save this download under a numbered name.",
+                )));
+            }
+            let headers = gtk::TextView::builder()
+                .height_request(80)
+                .monospace(true)
+                .build();
+            if job.needs_headers {
+                content.append(&gtk::Label::new(Some(
+                    "Re-enter the original request headers.",
+                )));
+                content.append(&headers);
+            }
+            let validation = gtk::Label::new(None);
+            validation.add_css_class("error");
+            content.append(&validation);
+            let job = job.clone();
+            dialog.connect_response(glib::clone!(
+                #[weak]
+                row,
+                #[weak]
+                list,
+                move |dialog, response| {
+                    if response == gtk::ResponseType::Accept {
+                        let buffer = headers.buffer();
+                        let parsed = parse_request_headers(&buffer.text(
+                            &buffer.start_iter(),
+                            &buffer.end_iter(),
+                            false,
+                        ));
+                        match parsed {
+                            Ok(headers) if !job.needs_headers || !headers.is_empty() => {
+                                list.remove(&row);
+                                start_download(job.clone(), headers, conflict, &list);
+                            }
+                            Ok(_) => {
+                                validation
+                                    .set_text("Enter the request headers used for this download.");
+                                return;
+                            }
+                            Err(error) => {
+                                validation.set_text(&error);
+                                return;
+                            }
+                        }
+                    }
+                    dialog.close();
+                }
+            ));
+            dialog.present();
+        }
+    ));
+    row.add_suffix(&button);
 }
 
 fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
@@ -495,19 +684,26 @@ fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
     Some((((total - bytes) as f64 * elapsed) / bytes as f64).ceil() as u64)
 }
 
-fn record_history(row: &adw::ActionRow) {
+fn record_history(row: &adw::ActionRow, id: Option<&str>) -> bool {
     row.set_widget_name("shelter-history");
     let status = row
         .subtitle()
         .map(|value| value.to_string())
         .unwrap_or_default();
     let entry = history::HistoryEntry {
+        id: id.map(str::to_owned),
         name: row.title().to_string(),
         status: status.clone(),
     };
     match history::HistoryStore::new(history::default_path()).append(entry.clone()) {
-        Ok(()) => add_remove_button(row, entry),
-        Err(error) => row.set_subtitle(&format!("{status} · Could not save history: {error}")),
+        Ok(()) => {
+            add_remove_button(row, entry);
+            true
+        }
+        Err(error) => {
+            row.set_subtitle(&format!("{status} · Could not save history: {error}"));
+            false
+        }
     }
 }
 
@@ -556,118 +752,14 @@ fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
     row.add_suffix(&button);
 }
 
-fn download(
-    url: &url::Url,
-    directory: PathBuf,
-    headers: &reqwest::header::HeaderMap,
-    sender: &mpsc::Sender<Update>,
-    cancelled: &AtomicBool,
-    paused: &(Mutex<bool>, Condvar),
-) -> Result<String, Box<dyn std::error::Error>> {
-    let mut response = request_with_retry(url, headers, cancelled)?;
-    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err("Unexpected partial response for a new download".into());
-    }
-    let disposition = response
-        .headers()
-        .get(reqwest::header::CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok());
-    let name = download_name(response.url(), disposition);
-    let path = directory.join(&name);
-    if path.exists() {
-        return Err("A file with this name already exists".into());
-    }
-    let partial = directory.join(format!(".{name}.shelter-part"));
-    let total = response.content_length();
-    let resolved_url = response.url().clone();
-    let validator = response
-        .headers()
-        .get(reqwest::header::ETAG)
-        .cloned()
-        .filter(|etag| {
-            etag.to_str()
-                .is_ok_and(|text| text.starts_with('"') && text.ends_with('"'))
-        });
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("Download cancelled".into());
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial)?;
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut bytes = 0;
-    let mut recovery_attempts = 0;
-    loop {
-        let (lock, wake) = paused;
-        let mut is_paused = lock.lock().unwrap();
-        while *is_paused && !cancelled.load(Ordering::Relaxed) {
-            is_paused = wake.wait(is_paused).unwrap();
-        }
-        drop(is_paused);
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("Download cancelled".into());
-        }
-        let count = match response.read(&mut buffer) {
-            Ok(count) => count,
-            Err(error) => {
-                let (Some(expected), Some(etag)) = (total, validator.as_ref()) else {
-                    return Err(error.into());
-                };
-                if bytes == 0 || bytes >= expected || recovery_attempts >= 2 {
-                    return Err(error.into());
-                }
-                recovery_attempts += 1;
-                let mut resume_headers = headers.clone();
-                resume_headers.insert(reqwest::header::RANGE, format!("bytes={bytes}-").parse()?);
-                resume_headers.insert(reqwest::header::IF_RANGE, etag.clone());
-                let resumed = request_with_retry(&resolved_url, &resume_headers, cancelled)?;
-                let expected_range = format!("bytes {bytes}-{}/{expected}", expected - 1);
-                if resumed.url() != &resolved_url
-                    || resumed.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                    || resumed
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|value| value.to_str().ok())
-                        != Some(expected_range.as_str())
-                    || resumed.headers().get(reqwest::header::ETAG) != Some(etag)
-                    || resumed.content_length() != Some(expected - bytes)
-                {
-                    return Err(
-                        "Server did not provide a safe matching range for resumption".into(),
-                    );
-                }
-                response = resumed;
-                continue;
-            }
-        };
-        if count == 0 {
-            break;
-        }
-        file.write_all(&buffer[..count])?;
-        bytes += count as u64;
-        let _ = sender.send(Update::Progress(bytes, total));
-    }
-    if let Some(expected) = total {
-        if bytes != expected {
-            return Err(
-                format!("Incomplete download: received {bytes} of {expected} bytes").into(),
-            );
-        }
-    }
-    file.sync_all()?;
-    drop(file);
-    std::fs::hard_link(&partial, &path)?;
-    std::fs::remove_file(&partial)?;
-    Ok(path.display().to_string())
-}
-
 fn request_with_retry(
     url: &url::Url,
     headers: &reqwest::header::HeaderMap,
     cancelled: &AtomicBool,
 ) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
-    let restrict_redirects = !headers.is_empty();
+    let restrict_redirects = headers
+        .keys()
+        .any(|name| !matches!(name.as_str(), "range" | "if-range"));
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -701,7 +793,7 @@ fn request_with_retry(
             }
             Ok(response) => return Ok(response),
             Err(error) if attempt == 2 || !(error.is_connect() || error.is_timeout()) => {
-                return Err(error.into())
+                return Err(format!("Network request failed: {}", error.without_url()).into())
             }
             Err(_) => {}
         }
@@ -803,7 +895,181 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
 
+    fn download(
+        url: &url::Url,
+        directory: PathBuf,
+        headers: &reqwest::header::HeaderMap,
+        sender: &mpsc::Sender<Update>,
+        cancelled: &AtomicBool,
+        paused: &(Mutex<bool>, Condvar),
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let mut job = direct::Job::new(url, directory.clone(), !headers.is_empty(), false);
+        let store = directory.join("records");
+        job.save(&store)?;
+        direct::download(
+            &mut job,
+            &store,
+            headers,
+            false,
+            &direct::Controls {
+                cancelled,
+                paused,
+                updates: sender,
+            },
+        )
+    }
+
+    fn partial(directory: &std::path::Path) -> Option<PathBuf> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "part")
+            })
+    }
+
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture_directory() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn serve(
+        responses: Vec<(&'static str, &'static [u8])>,
+    ) -> (url::Url, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            for (expected, response) in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => panic!("Fixture did not receive {expected}: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut request = String::new();
+                use std::io::BufRead;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(request.contains(expected), "{request}");
+                stream.write_all(response).unwrap();
+            }
+        });
+        (
+            url::Url::parse(&format!("http://{address}/file.txt")).unwrap(),
+            worker,
+        )
+    }
+
+    #[test]
+    fn restores_a_checkpoint_and_discards_uncommitted_bytes() {
+        let (url, server) = serve(vec![
+            ("get /file.txt", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"same\"\r\nConnection: close\r\n\r\nhello"),
+            ("range: bytes=5-9", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"changed\"\r\nConnection: close\r\n\r\nother"),
+            ("range: bytes=5-9", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"same\"\r\nConnection: close\r\n\r\nworld"),
+        ]);
+        let directory = fixture_directory();
+        let store = directory.join("records");
+        let mut job = direct::Job::new(&url, directory.clone(), false, false);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+        };
+        assert!(direct::download(&mut job, &store, &Default::default(), false, &controls).is_err());
+        drop(job);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(partial(&directory).unwrap())
+            .unwrap()
+            .write_all(b"uncommitted")
+            .unwrap();
+        let mut job = direct::Job::load_all(&store)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let path =
+            direct::download(&mut job, &store, &Default::default(), false, &controls).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"helloworld");
+        // A close after publication but before updating history returns the same file.
+        let mut job = direct::Job::load_all(&store)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            direct::download(&mut job, &store, &Default::default(), false, &controls).unwrap(),
+            path
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn keeps_both_files_after_a_destination_conflict() {
+        const FULL: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let (url, server) = serve(vec![("get /file.txt", FULL), ("get /file.txt", FULL)]);
+        let directory = fixture_directory();
+        std::fs::write(directory.join("file.txt"), b"original").unwrap();
+        std::fs::write(directory.join("file (1).txt"), b"first").unwrap();
+        let store = directory.join("records");
+        let mut job = direct::Job::new(&url, directory.clone(), false, false);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+        };
+        assert!(
+            direct::download(&mut job, &store, &Default::default(), false, &controls)
+                .unwrap_err()
+                .is::<direct::Conflict>()
+        );
+        let path =
+            direct::download(&mut job, &store, &Default::default(), true, &controls).unwrap();
+        assert_eq!(path, directory.join("file (2).txt"));
+        assert_eq!(std::fs::read(path).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(directory.join("file.txt")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(directory.join("file (1).txt")).unwrap(),
+            b"first"
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn estimates_remaining_time_when_progress_is_known() {
@@ -866,7 +1132,7 @@ mod tests {
     fn run_download(
         response: &'static [u8],
         existing: Option<&[u8]>,
-    ) -> (Result<String, String>, Vec<u8>) {
+    ) -> (Result<PathBuf, String>, Vec<u8>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -934,7 +1200,7 @@ mod tests {
             let (mut second, _) = listener.accept().unwrap();
             let count = second.read(&mut request).unwrap();
             let text = String::from_utf8_lossy(&request[..count]).to_lowercase();
-            assert!(text.contains("range: bytes=5-"));
+            assert!(text.contains("range: bytes=5-9"));
             assert!(text.contains("if-range: \"version1\""));
             second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"version1\"\r\nConnection: close\r\n\r\nworld").unwrap();
         });
@@ -998,7 +1264,7 @@ mod tests {
         assert!(result.is_err());
         assert!(!directory.join("file.txt").exists());
         assert_eq!(
-            std::fs::read(directory.join(".file.txt.shelter-part")).unwrap(),
+            std::fs::read(partial(&directory).unwrap()).unwrap(),
             b"hello"
         );
         std::fs::remove_dir_all(directory).unwrap();
@@ -1080,7 +1346,6 @@ mod tests {
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
-        let path = directory.join(".file.txt.shelter-part");
         let cancelled = Arc::new(AtomicBool::new(false));
         let paused = Arc::new((Mutex::new(true), Condvar::new()));
         let worker_cancelled = cancelled.clone();
@@ -1102,10 +1367,10 @@ mod tests {
         });
         server.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !path.exists() && Instant::now() < deadline {
+        while partial(&directory).is_none() && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        assert!(path.exists(), "download did not start");
+        let path = partial(&directory).expect("download did not start");
         {
             let _guard = paused.0.lock().unwrap();
             cancelled.store(true, Ordering::Relaxed);

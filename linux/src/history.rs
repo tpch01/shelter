@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     pub status: String,
 }
@@ -28,6 +30,13 @@ impl HistoryStore {
 
     pub fn append(&self, entry: HistoryEntry) -> io::Result<()> {
         let mut entries = self.load()?;
+        if entry.id.as_ref().is_some_and(|id| {
+            entries
+                .iter()
+                .any(|existing| existing.id.as_ref() == Some(id))
+        }) {
+            return Ok(());
+        }
         entries.push(entry);
         self.save(&entries)
     }
@@ -86,6 +95,7 @@ mod tests {
         let path = path();
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
+            id: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
@@ -102,6 +112,7 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         assert!(store
             .append(HistoryEntry {
+                id: None,
                 name: "file".into(),
                 status: "Completed".into()
             })
@@ -116,6 +127,7 @@ mod tests {
         let path = path();
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
+            id: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
