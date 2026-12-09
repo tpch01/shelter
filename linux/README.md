@@ -25,7 +25,7 @@ already exists. **Move Selected Files to Trash…** requires confirmation and
 only handles files Shelter can identify. **Download again** uses the original
 source in new history records and creates a separate transfer.
 
-The header has a sidebar toggle, transfer rates, Add, Pause/Resume, Clear
+The header has transfer rates, Add, Pause/Resume, Clear
 Completed, traffic profiles, and search. Download speed reflects data received
 by Shelter. Direct file downloads do not send file payloads, so upload is zero.
 Balanced caps aggregate downloads at 25 MiB/s and Quiet at 5 MiB/s. Unlimited
@@ -35,10 +35,10 @@ The table below the header shows the name, status, transfer progress, source,
 speed, and creation date. It scrolls horizontally when the window is narrow.
 Dates are shown when they were recorded.
 
-The sidebar is visible by default in wide windows. Use the header button to
-toggle it and the sidebar to switch between download states or filter by tag.
-In narrow windows it opens over the table and closes when you choose a view.
-The bottom of the sidebar holds download actions, details, and preferences.
+The sidebar stays visible at every window size. Its header has buttons to
+focus search and open the download actions menu. Use the sidebar to switch
+between download states or filter by tag. Details and preferences are at the
+bottom.
 Open the details to view the original link and live transfer statistics.
 Select several rows to inspect them as a group. Right-click a row or press
 **Shift+F10** for its actions. In the download actions menu, **Edit Selected

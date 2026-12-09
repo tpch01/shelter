@@ -70,7 +70,7 @@ fn build_ui(app: &adw::Application) {
     queue.restore();
     queue.attach_tag_filter(&library);
     queue.attach_header(&library);
-    library.sidebar_tools.append(&queue.actions());
+    library.sidebar_header.pack_end(&queue.actions());
     let details = ui::icon_button("shelter-details-symbolic", "Detalles de descarga");
     details.add_css_class("flat");
     details.set_sensitive(false);
