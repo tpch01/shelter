@@ -2,6 +2,10 @@ use adw::prelude::*;
 use gtk::glib;
 use std::io::{Read, Write};
 use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 const APP_ID: &str = "co.hapy.Harbor.Linux";
@@ -105,6 +109,7 @@ fn build_ui(app: &adw::Application) {
 enum Update {
     Progress(u64, Option<u64>),
     Finished(Result<String, String>),
+    Cancelled,
 }
 
 fn start_download(url: url::Url, list: &gtk::ListBox) {
@@ -122,11 +127,28 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
         .valign(gtk::Align::Center)
         .build();
     row.add_suffix(&progress);
+    let cancel = gtk::Button::builder()
+        .icon_name("process-stop-symbolic")
+        .tooltip_text("Cancel download")
+        .valign(gtk::Align::Center)
+        .build();
+    row.add_suffix(&cancel);
     list.append(&row);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_flag = cancelled.clone();
+    cancel.connect_clicked(move |button| {
+        cancel_flag.store(true, Ordering::Relaxed);
+        button.set_sensitive(false);
+    });
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = download(&url, &sender).map_err(|error| error.to_string());
-        let _ = sender.send(Update::Finished(result));
+        let result = download(&url, &sender, &cancelled).map_err(|error| error.to_string());
+        let update = if cancelled.load(Ordering::Relaxed) && result.is_err() {
+            Update::Cancelled
+        } else {
+            Update::Finished(result)
+        };
+        let _ = sender.send(update);
     });
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(update) = receiver.try_recv() {
@@ -149,6 +171,7 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
                     }
                 }
                 Update::Finished(result) => {
+                    cancel.set_visible(false);
                     match result {
                         Ok(path) => {
                             progress.set_fraction(1.0);
@@ -156,6 +179,11 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
                         }
                         Err(error) => row.set_subtitle(&format!("Failed: {error}")),
                     }
+                    return glib::ControlFlow::Break;
+                }
+                Update::Cancelled => {
+                    cancel.set_visible(false);
+                    row.set_subtitle("Cancelled · partial file retained");
                     return glib::ControlFlow::Break;
                 }
             }
@@ -167,6 +195,7 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
 fn download(
     url: &url::Url,
     sender: &mpsc::Sender<Update>,
+    cancelled: &AtomicBool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let name = url
         .path_segments()
@@ -185,6 +214,9 @@ fn download(
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0;
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
         let count = response.read(&mut buffer)?;
         if count == 0 {
             break;
