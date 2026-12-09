@@ -1,4 +1,6 @@
-use crate::{direct, estimate_remaining, history, parse_request_headers, report_error, ui, Update};
+use crate::{
+    direct, estimate_remaining, history, parse_request_headers, report_error, tags, ui, Update,
+};
 use adw::prelude::*;
 use gtk::glib;
 use reqwest::header::HeaderMap;
@@ -208,6 +210,8 @@ pub struct Queue {
     settings: Cell<Settings>,
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
+    tag_book: RefCell<tags::Book>,
+    tag_filter: glib::WeakRef<gtk::DropDown>,
 }
 
 impl Queue {
@@ -224,12 +228,14 @@ impl Queue {
             settings: Cell::new(settings),
             entries: RefCell::default(),
             history: RefCell::default(),
+            tag_book: RefCell::default(),
+            tag_filter: glib::WeakRef::new(),
         })
     }
 
     pub fn restore(self: &Rc<Self>) {
         let mut completed = std::collections::HashSet::new();
-        match history::HistoryStore::new(history::default_path()).load() {
+        match history::HistoryStore::new(history::default_path()).load_with_ids() {
             Ok(entries) => {
                 for entry in entries {
                     if let Some(id) = &entry.id {
@@ -538,6 +544,7 @@ impl Queue {
                 if self.settings.get().auto_clear {
                     match job.forget(&store) {
                         Ok(()) => {
+                            self.remove_tags(&[job.id().to_owned()]);
                             self.remove_row(&entry.row);
                             self.pump();
                             return;
@@ -580,6 +587,272 @@ impl Queue {
             }
         }
         self.pump();
+    }
+
+    pub fn attach_tag_filter(self: &Rc<Self>, library: &ui::Library) {
+        self.tag_filter.set(Some(&library.tags));
+        let result = tags::Store::user().load();
+        match result {
+            Ok(book) => *self.tag_book.borrow_mut() = book,
+            Err(error) => self.error("Could not load tags", &error),
+        }
+        self.refresh_tags();
+        let queue = Rc::downgrade(self);
+        library.set_tag_filter(move |row| {
+            let Some(queue) = queue.upgrade() else {
+                return true;
+            };
+            let Some(filter) = queue.tag_filter.upgrade() else {
+                return true;
+            };
+            if filter.selected() == 0 || filter.selected() == gtk::INVALID_LIST_POSITION {
+                return true;
+            }
+            let Some(selected) = dropdown_text(&filter) else {
+                return true;
+            };
+            queue.tags_for_row(row).iter().any(|tag| tag == &selected)
+        });
+        let queue = Rc::downgrade(self);
+        library.manage_tags.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.manage_tags();
+            }
+        });
+    }
+
+    fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
+        if let Some(entry) = self.find_transfer(row) {
+            return Some(entry.job.borrow().id().to_owned());
+        }
+        self.find_history(row)?.id
+    }
+
+    fn tags_for_id(&self, id: Option<&str>) -> Vec<String> {
+        id.map_or_else(Vec::new, |id| {
+            self.tag_book.borrow().for_download(id).to_vec()
+        })
+    }
+
+    fn tags_for_row(&self, row: &adw::ActionRow) -> Vec<String> {
+        self.tags_for_id(self.tag_id(row).as_deref())
+    }
+
+    fn refresh_tags(&self) {
+        if let Some(filter) = self.tag_filter.upgrade() {
+            let old = (filter.selected() != 0)
+                .then(|| dropdown_text(&filter))
+                .flatten();
+            let names = self.tag_book.borrow().names();
+            let selected = old
+                .and_then(|tag| names.iter().position(|name| name == &tag))
+                .map_or(0, |index| index as u32 + 1);
+            let values = std::iter::once("All Tags")
+                .chain(names.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            filter.set_model(Some(&gtk::StringList::new(&values)));
+            filter.set_selected(selected);
+        }
+        self.invalidate();
+    }
+
+    fn update_tags(&self, operation: impl FnOnce(&mut tags::Book)) -> bool {
+        match tags::Store::user().update(operation) {
+            Ok(book) => {
+                *self.tag_book.borrow_mut() = book;
+                self.refresh_tags();
+                true
+            }
+            Err(error) => {
+                self.error("Could not save tags", &error);
+                false
+            }
+        }
+    }
+
+    fn remove_tags(&self, ids: &[String]) {
+        if ids
+            .iter()
+            .any(|id| !self.tag_book.borrow().for_download(id).is_empty())
+        {
+            self.update_tags(|book| book.remove_downloads(ids));
+        }
+    }
+
+    fn selected_actions(&self) -> Vec<adw::ActionRow> {
+        self.selected_rows()
+            .into_iter()
+            .filter_map(|row| row.downcast::<adw::ActionRow>().ok())
+            .collect()
+    }
+
+    fn edit_tags(self: &Rc<Self>, rows: Vec<adw::ActionRow>) {
+        let ids = rows
+            .iter()
+            .filter_map(|row| self.tag_id(row))
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(parent) = self.parent() else {
+            return;
+        };
+        let dialog = gtk::Dialog::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .title("Edit Tags")
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let save = dialog.add_button("Save", gtk::ResponseType::Accept);
+        save.add_css_class("suggested-action");
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        let area = dialog.content_area();
+        area.set_spacing(10);
+        area.set_margin_start(18);
+        area.set_margin_end(18);
+        area.set_margin_top(12);
+        area.set_margin_bottom(12);
+        let operation = gtk::DropDown::from_strings(&["Add Tags", "Remove Tags"]);
+        ui::accessible_label(&operation, "Tag operation");
+        if ids.len() > 1 {
+            area.append(&operation);
+        }
+        let input = gtk::Entry::builder()
+            .width_chars(30)
+            .activates_default(true)
+            .placeholder_text("Work, Archive")
+            .build();
+        if ids.len() == 1 {
+            input.set_text(&self.tag_book.borrow().for_download(&ids[0]).join(", "));
+        }
+        let help = gtk::Label::builder()
+            .label("Separate tags with commas.")
+            .xalign(0.0)
+            .build();
+        ui::accessible_label(&input, "Tags separated by commas");
+        area.append(&help);
+        area.append(&input);
+        let validation = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["error"])
+            .build();
+        area.append(&validation);
+        let queue = self.clone();
+        dialog.connect_response(glib::clone!(
+            #[weak]
+            input,
+            #[weak]
+            validation,
+            move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    let labels = match tags::parse(&input.text()) {
+                        Ok(labels) => labels,
+                        Err(error) => {
+                            validation.set_text(&error);
+                            input.grab_focus();
+                            return;
+                        }
+                    };
+                    let edit = if ids.len() == 1 {
+                        tags::Edit::Replace
+                    } else if operation.selected() == 0 {
+                        tags::Edit::Add
+                    } else {
+                        tags::Edit::Remove
+                    };
+                    if !queue.update_tags(|book| book.edit(&ids, &labels, edit)) {
+                        return;
+                    }
+                }
+                dialog.close();
+            }
+        ));
+        dialog.present();
+        input.grab_focus();
+    }
+
+    fn manage_tags(self: &Rc<Self>) {
+        let Some(parent) = self.parent() else {
+            return;
+        };
+        let names = self.tag_book.borrow().names();
+        if names.is_empty() {
+            report_error(
+                &parent,
+                "No Tags",
+                "Select a download and use Edit Tags to create a tag.",
+            );
+            return;
+        }
+        let values = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let dialog = gtk::Dialog::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .title("Manage Tags")
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let delete = dialog.add_button("Remove From All Downloads", gtk::ResponseType::Other(1));
+        delete.add_css_class("destructive-action");
+        dialog.add_button("Rename", gtk::ResponseType::Accept);
+        let area = dialog.content_area();
+        area.set_spacing(10);
+        area.set_margin_start(18);
+        area.set_margin_end(18);
+        area.set_margin_top(12);
+        area.set_margin_bottom(12);
+        let select = gtk::DropDown::from_strings(&values);
+        ui::accessible_label(&select, "Existing tag");
+        let input = gtk::Entry::builder()
+            .placeholder_text("New tag name")
+            .build();
+        ui::accessible_label(&input, "New tag name");
+        let validation = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["error"])
+            .build();
+        area.append(&select);
+        area.append(&input);
+        area.append(&validation);
+        let queue = self.clone();
+        dialog.connect_response(glib::clone!(
+            #[weak]
+            select,
+            #[weak]
+            input,
+            #[weak]
+            validation,
+            move |dialog, response| {
+                if let Some(current) = dropdown_text(&select) {
+                    let saved = match response {
+                        gtk::ResponseType::Accept => {
+                            let Ok(labels) = tags::parse(&input.text()) else {
+                                validation.set_text("Enter a name of up to 40 characters.");
+                                input.grab_focus();
+                                return;
+                            };
+                            if labels.len() != 1 {
+                                validation.set_text("Enter one tag name.");
+                                input.grab_focus();
+                                return;
+                            }
+                            queue.update_tags(|book| book.rename(&current, &labels[0]))
+                        }
+                        gtk::ResponseType::Other(1) => {
+                            queue.update_tags(|book| book.remove_name(&current))
+                        }
+                        _ => true,
+                    };
+                    if !saved {
+                        return;
+                    }
+                }
+                dialog.close();
+            }
+        ));
+        dialog.present();
+        select.grab_focus();
     }
 
     fn attach_open(self: &Rc<Self>, row: &adw::ActionRow, entry: &history::HistoryEntry) {
@@ -658,6 +931,7 @@ impl Queue {
                     .subtitle()
                     .map(|status| status.to_string())
                     .filter(|_| status != Status::Active),
+                tags: self.tags_for_id(Some(job.id())),
                 file: None,
             });
         }
@@ -699,17 +973,13 @@ impl Queue {
             progress: (item.outcome() == history::Outcome::Completed).then(|| "100%".into()),
             speed: None,
             eta: None,
+            tags: self.tags_for_id(item.id.as_deref()),
             message: (item.outcome() != history::Outcome::Completed).then_some(item.status),
         })
     }
 
     pub fn show_selected_details(self: &Rc<Self>) {
-        let rows = self
-            .selected_rows()
-            .into_iter()
-            .filter_map(|row| row.downcast::<adw::ActionRow>().ok())
-            .collect();
-        self.show_details(rows);
+        self.show_details(self.selected_actions());
     }
 
     pub fn show_details(self: &Rc<Self>, rows: Vec<adw::ActionRow>) {
@@ -788,6 +1058,14 @@ impl Queue {
                 });
             }
         }
+        let edit = gtk::Button::with_label("Edit Tags…");
+        inspector.add_action(&edit);
+        let queue = Rc::downgrade(self);
+        edit.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.edit_tags(rows.clone());
+            }
+        });
         inspector.present();
     }
 
@@ -877,6 +1155,10 @@ impl Queue {
         add(
             "Details",
             Box::new(|queue, row| queue.show_details(vec![row.clone()])),
+        );
+        add(
+            "Edit Tags…",
+            Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
         );
         for (label, action) in [
             ("Open File", FileAction::Open),
@@ -1023,6 +1305,11 @@ impl Queue {
                 self.history
                     .borrow_mut()
                     .retain(|candidate| !items.iter().any(|item| item.row == candidate.row));
+                let ids = items
+                    .iter()
+                    .filter_map(|item| item.entry.id.clone())
+                    .collect::<Vec<_>>();
+                self.remove_tags(&ids);
                 for item in items {
                     self.remove_row(&item.row);
                 }
@@ -1037,6 +1324,7 @@ impl Queue {
                 self.entries
                     .borrow_mut()
                     .retain(|candidate| !Rc::ptr_eq(candidate, entry));
+                self.remove_tags(&[entry.job.borrow().id().to_owned()]);
                 self.remove_row(&entry.row);
                 true
             }
@@ -1319,6 +1607,32 @@ impl Queue {
             }
         });
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let edit_tags = gtk::Button::with_label("Edit Selected Tags…");
+        edit_tags.add_css_class("flat");
+        let queue = Rc::downgrade(self);
+        edit_tags.connect_clicked(glib::clone!(
+            #[weak]
+            popover,
+            move |_| {
+                popover.popdown();
+                if let Some(queue) = queue.upgrade() {
+                    queue.edit_tags(queue.selected_actions());
+                }
+            }
+        ));
+        let queue = Rc::downgrade(self);
+        popover.connect_map(glib::clone!(
+            #[weak]
+            edit_tags,
+            move |_| {
+                edit_tags.set_sensitive(
+                    queue
+                        .upgrade()
+                        .is_some_and(|queue| !queue.selected_actions().is_empty()),
+                );
+            }
+        ));
+        content.append(&edit_tags);
         self.add_remove_actions(&popover, &content);
         popover.set_child(Some(&content));
         menu.set_popover(Some(&popover));
@@ -1671,6 +1985,14 @@ impl Metrics {
             |speed| format!("{}/s", gtk::glib::format_size(speed as u64)),
         )
     }
+}
+
+fn dropdown_text(dropdown: &gtk::DropDown) -> Option<String> {
+    dropdown
+        .selected_item()?
+        .downcast::<gtk::StringObject>()
+        .ok()
+        .map(|value| value.string().to_string())
 }
 
 fn duration_label(seconds: u64) -> String {

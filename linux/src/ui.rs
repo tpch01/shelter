@@ -1,6 +1,6 @@
 use adw::prelude::*;
 use gtk::glib;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -38,12 +38,17 @@ impl Filter {
     }
 }
 
+type RowFilter = Box<dyn Fn(&adw::ActionRow) -> bool>;
+
 pub struct Library {
     pub window: adw::ApplicationWindow,
     pub header: adw::HeaderBar,
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
     pub add: gtk::Button,
+    pub tags: gtk::DropDown,
+    pub manage_tags: gtk::Button,
+    extra_filter: Rc<RefCell<Option<RowFilter>>>,
 }
 
 impl Library {
@@ -139,6 +144,19 @@ impl Library {
             navigation.append(&row);
         }
         navigation.select_row(navigation.row_at_index(0).as_ref());
+        let tags = gtk::DropDown::from_strings(&["All Tags"]);
+        accessible_label(&tags, "Filter downloads by tag");
+        tags.set_hexpand(true);
+        let manage_tags = icon_button("emblem-system-symbolic", "Manage Tags");
+        let tag_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        tag_tools.append(&tags);
+        tag_tools.append(&manage_tags);
+        tag_tools.set_margin_start(12);
+        tag_tools.set_margin_end(12);
+        tag_tools.set_margin_bottom(12);
+        let nav_content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        nav_content.append(&navigation);
+        nav_content.append(&tag_tools);
         let side_header = adw::HeaderBar::new();
         side_header.set_title_widget(Some(&adw::WindowTitle::new("Shelter", "")));
         side_header.set_show_start_title_buttons(false);
@@ -147,7 +165,7 @@ impl Library {
         sidebar.add_top_bar(&side_header);
         let sidebar_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&navigation)
+            .child(&nav_content)
             .build();
         sidebar.set_content(Some(&sidebar_scroll));
         let split = adw::OverlaySplitView::builder()
@@ -182,6 +200,8 @@ impl Library {
         window.add_breakpoint(narrow);
 
         let selected = Rc::new(Cell::new(Filter::All));
+        let extra_filter: Rc<RefCell<Option<RowFilter>>> = Rc::default();
+        let tag_filter = extra_filter.clone();
         list.set_filter_func(glib::clone!(
             #[weak]
             search,
@@ -198,6 +218,10 @@ impl Library {
                         .title()
                         .to_lowercase()
                         .contains(&search.text().trim().to_lowercase())
+                    && tag_filter
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|filter| filter(item))
             }
         ));
         search.connect_search_changed(glib::clone!(
@@ -251,13 +275,26 @@ impl Library {
             ),
         );
 
+        tags.connect_selected_notify(glib::clone!(
+            #[weak]
+            list,
+            move |_| list.invalidate_filter()
+        ));
         Self {
             window,
             header,
             stack,
             list,
             add,
+            tags,
+            manage_tags,
+            extra_filter,
         }
+    }
+
+    pub fn set_tag_filter(&self, filter: impl Fn(&adw::ActionRow) -> bool + 'static) {
+        *self.extra_filter.borrow_mut() = Some(Box::new(filter));
+        self.list.invalidate_filter();
     }
 }
 
@@ -299,6 +336,7 @@ pub struct Detail {
     pub speed: Option<String>,
     pub eta: Option<String>,
     pub message: Option<String>,
+    pub tags: Vec<String>,
     pub file: Option<std::path::PathBuf>,
 }
 
@@ -353,6 +391,7 @@ impl Inspector {
                 "Speed",
                 "Remaining",
                 "Details",
+                "Tags",
             ]
         };
         let mut fields = vec![name];
@@ -483,6 +522,11 @@ impl Inspector {
                     or_dash(detail.speed.as_deref()),
                     or_dash(detail.eta.as_deref()),
                     or_dash(detail.message.as_deref()),
+                    if detail.tags.is_empty() {
+                        "—".into()
+                    } else {
+                        detail.tags.join(", ")
+                    },
                 ]
             } else {
                 vec!["Download Removed".into()]

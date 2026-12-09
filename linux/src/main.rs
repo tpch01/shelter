@@ -3,6 +3,7 @@ mod direct;
 mod history;
 mod mediafire;
 mod queue;
+mod tags;
 mod ui;
 use gtk::glib;
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ fn build_ui(app: &adw::Application) {
     let header = &library.header;
     let queue = queue::Queue::new(list, stack);
     queue.restore();
+    queue.attach_tag_filter(&library);
     header.pack_end(&queue.actions());
     let details = ui::icon_button("dialog-information-symbolic", "Download Details");
     details.set_sensitive(false);

@@ -62,6 +62,21 @@ impl HistoryStore {
         }
     }
 
+    pub fn load_with_ids(&self) -> io::Result<Vec<HistoryEntry>> {
+        let mut entries = self.load()?;
+        let mut changed = false;
+        for entry in &mut entries {
+            if entry.id.is_none() {
+                entry.id = Some(gtk::glib::uuid_string_random().to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&entries)?;
+        }
+        Ok(entries)
+    }
+
     pub fn append(&self, entry: HistoryEntry) -> io::Result<()> {
         let mut entries = self.load()?;
         if entry.id.as_ref().is_some_and(|id| {
@@ -144,6 +159,23 @@ mod tests {
         };
         store.append(entry.clone()).unwrap();
         assert_eq!(store.load().unwrap(), vec![entry]);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn assigns_distinct_stable_ids_to_legacy_history_entries() {
+        let path = path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            br#"[{"name":"file","status":"Completed"},{"name":"file","status":"Completed"}]"#,
+        )
+        .unwrap();
+        let store = HistoryStore::new(path.clone());
+        let entries = store.load_with_ids().unwrap();
+        assert!(entries.iter().all(|entry| entry.id.is_some()));
+        assert_ne!(entries[0].id, entries[1].id);
+        assert_eq!(entries, store.load_with_ids().unwrap());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
