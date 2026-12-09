@@ -1,10 +1,11 @@
 use adw::prelude::*;
 use gtk::glib;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, Mutex,
 };
 use std::time::Duration;
 
@@ -79,6 +80,8 @@ fn build_ui(app: &adw::Application) {
             dialog.set_default_response(gtk::ResponseType::Accept);
             dialog.connect_response(glib::clone!(
                 #[weak]
+                window,
+                #[weak]
                 list,
                 #[weak]
                 stack,
@@ -87,8 +90,38 @@ fn build_ui(app: &adw::Application) {
                         let text = entry.text().to_string();
                         match url::Url::parse(&text) {
                             Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                                start_download(url, &list);
-                                stack.set_visible_child_name("downloads");
+                                let chooser = gtk::FileChooserNative::new(
+                                    Some("Choose Download Folder"),
+                                    Some(&window),
+                                    gtk::FileChooserAction::SelectFolder,
+                                    Some("Select"),
+                                    Some("Cancel"),
+                                );
+                                if let Some(folder) =
+                                    glib::user_special_dir(glib::UserDirectory::Downloads)
+                                {
+                                    let _ = chooser.set_current_folder(Some(
+                                        &gtk::gio::File::for_path(folder),
+                                    ));
+                                }
+                                chooser.connect_response(glib::clone!(
+                                    #[weak]
+                                    list,
+                                    #[weak]
+                                    stack,
+                                    move |chooser, response| {
+                                        if response == gtk::ResponseType::Accept {
+                                            if let Some(folder) =
+                                                chooser.file().and_then(|file| file.path())
+                                            {
+                                                start_download(url.clone(), folder, &list);
+                                                stack.set_visible_child_name("downloads");
+                                            }
+                                        }
+                                        chooser.destroy();
+                                    }
+                                ));
+                                chooser.show();
                             }
                             _ => {
                                 entry.add_css_class("error");
@@ -112,7 +145,7 @@ enum Update {
     Cancelled,
 }
 
-fn start_download(url: url::Url, list: &gtk::ListBox) {
+fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
     let name = url
         .path_segments()
         .and_then(|mut parts| parts.next_back())
@@ -127,6 +160,27 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
         .valign(gtk::Align::Center)
         .build();
     row.add_suffix(&progress);
+    let paused = Arc::new((Mutex::new(false), Condvar::new()));
+    let pause = gtk::Button::builder()
+        .icon_name("media-playback-pause-symbolic")
+        .tooltip_text("Pause download")
+        .valign(gtk::Align::Center)
+        .build();
+    let pause_state = paused.clone();
+    pause.connect_clicked(move |button| {
+        let (lock, wake) = &*pause_state;
+        let mut is_paused = lock.lock().unwrap();
+        *is_paused = !*is_paused;
+        if *is_paused {
+            button.set_icon_name("media-playback-start-symbolic");
+            button.set_tooltip_text(Some("Resume download"));
+        } else {
+            button.set_icon_name("media-playback-pause-symbolic");
+            button.set_tooltip_text(Some("Pause download"));
+            wake.notify_one();
+        }
+    });
+    row.add_suffix(&pause);
     let cancel = gtk::Button::builder()
         .icon_name("process-stop-symbolic")
         .tooltip_text("Cancel download")
@@ -136,13 +190,17 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
     list.append(&row);
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = cancelled.clone();
+    let cancel_pause = paused.clone();
     cancel.connect_clicked(move |button| {
+        let _guard = cancel_pause.0.lock().unwrap();
         cancel_flag.store(true, Ordering::Relaxed);
+        cancel_pause.1.notify_one();
         button.set_sensitive(false);
     });
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = download(&url, &sender, &cancelled).map_err(|error| error.to_string());
+        let result = download(&url, directory, &sender, &cancelled, &paused)
+            .map_err(|error| error.to_string());
         let update = if cancelled.load(Ordering::Relaxed) && result.is_err() {
             Update::Cancelled
         } else {
@@ -172,6 +230,7 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
                 }
                 Update::Finished(result) => {
                     cancel.set_visible(false);
+                    pause.set_visible(false);
                     match result {
                         Ok(path) => {
                             progress.set_fraction(1.0);
@@ -183,6 +242,7 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
                 }
                 Update::Cancelled => {
                     cancel.set_visible(false);
+                    pause.set_visible(false);
                     row.set_subtitle("Cancelled · partial file retained");
                     return glib::ControlFlow::Break;
                 }
@@ -194,16 +254,16 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
 
 fn download(
     url: &url::Url,
+    directory: PathBuf,
     sender: &mpsc::Sender<Update>,
     cancelled: &AtomicBool,
+    paused: &(Mutex<bool>, Condvar),
 ) -> Result<String, Box<dyn std::error::Error>> {
     let name = url
         .path_segments()
         .and_then(|mut parts| parts.next_back())
         .filter(|name| !name.is_empty() && *name != "." && *name != "..")
         .ok_or("The URL must end in a filename")?;
-    let directory = glib::user_special_dir(glib::UserDirectory::Downloads)
-        .ok_or("Downloads folder is unavailable")?;
     let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
     let total = response.content_length();
@@ -214,6 +274,12 @@ fn download(
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0;
     loop {
+        let (lock, wake) = paused;
+        let mut is_paused = lock.lock().unwrap();
+        while *is_paused && !cancelled.load(Ordering::Relaxed) {
+            is_paused = wake.wait(is_paused).unwrap();
+        }
+        drop(is_paused);
         if cancelled.load(Ordering::Relaxed) {
             return Err("Download cancelled".into());
         }
