@@ -1,4 +1,4 @@
-use crate::{direct, estimate_remaining, parse_request_headers, report_error, Update};
+use crate::{direct, estimate_remaining, history, parse_request_headers, report_error, Update};
 use adw::prelude::*;
 use gtk::glib;
 use reqwest::header::HeaderMap;
@@ -23,6 +23,7 @@ const MAX_LIMIT: u32 = 16;
 struct Settings {
     limit: u32,
     auto_start: bool,
+    auto_clear: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +31,7 @@ impl Default for Settings {
         Self {
             limit: 3,
             auto_start: true,
+            auto_clear: false,
         }
     }
 }
@@ -174,12 +176,19 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
+struct HistoryRow {
+    row: adw::ActionRow,
+    entry: history::HistoryEntry,
+}
+
 pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
     settings_path: PathBuf,
     settings: Cell<Settings>,
     entries: RefCell<Vec<Rc<Entry>>>,
+    history: RefCell<Vec<HistoryRow>>,
 }
 
 impl Queue {
@@ -195,10 +204,31 @@ impl Queue {
             settings_path,
             settings: Cell::new(settings),
             entries: RefCell::default(),
+            history: RefCell::default(),
         })
     }
 
-    pub fn restore(self: &Rc<Self>, completed: &std::collections::HashSet<String>) {
+    pub fn restore(self: &Rc<Self>) {
+        let mut completed = std::collections::HashSet::new();
+        match history::HistoryStore::new(history::default_path()).load() {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Some(id) = &entry.id {
+                        completed.insert(id.clone());
+                    }
+                    let row = adw::ActionRow::builder()
+                        .use_markup(false)
+                        .title(&entry.name)
+                        .build();
+                    if let (Some(list), Some(stack)) = (self.list.upgrade(), self.stack.upgrade()) {
+                        self.attach_history(&row, entry);
+                        list.append(&row);
+                        stack.set_visible_child_name("downloads");
+                    }
+                }
+            }
+            Err(error) => self.error("Could not read the download history", &error),
+        }
         let store = direct::store_path();
         let mut jobs = match direct::Job::load_all(&store) {
             Ok(jobs) => jobs
@@ -235,8 +265,17 @@ impl Queue {
         self.settings.get().auto_start
     }
 
-    pub fn add(self: &Rc<Self>, mut job: direct::Job, headers: HeaderMap, start_paused: bool) {
-        job.queue_state = if start_paused {
+    pub fn add(self: &Rc<Self>, job: direct::Job, headers: HeaderMap, start_paused: bool) {
+        self.enqueue(job, Some(headers), start_paused);
+    }
+
+    fn enqueue(
+        self: &Rc<Self>,
+        mut job: direct::Job,
+        headers: Option<HeaderMap>,
+        start_paused: bool,
+    ) {
+        job.queue_state = if start_paused || (job.needs_headers && headers.is_none()) {
             direct::QueueState::Paused
         } else {
             direct::QueueState::Waiting
@@ -245,7 +284,7 @@ impl Queue {
             self.error("Could not save the new download", &error);
             return;
         }
-        self.insert(job, Some(headers));
+        self.insert(job, headers);
         self.pump();
     }
 
@@ -432,26 +471,135 @@ impl Queue {
                 self.display(entry, status, &error.status());
             }
             Finished::Completed(path) => {
-                let job = entry.job.borrow();
-                entry.row.remove(&entry.primary);
-                entry.row.remove(&entry.cancel);
-                entry.row.remove(&entry.progress);
-                entry
-                    .row
-                    .set_subtitle(&format!("Saved to {}", path.display()));
-                crate::add_open_button(&entry.row, path);
-                if crate::record_history(&entry.row, Some(job.id())) {
-                    if let Err(error) = job.forget(&direct::store_path()) {
-                        self.error("Could not finish saving download history", &error);
-                    }
-                }
                 self.entries
                     .borrow_mut()
                     .retain(|candidate| !Rc::ptr_eq(candidate, entry));
+                let job = entry.job.borrow();
+                let store = direct::store_path();
+                if self.settings.get().auto_clear {
+                    match job.forget(&store) {
+                        Ok(()) => {
+                            self.remove_row(&entry.row);
+                            self.pump();
+                            return;
+                        }
+                        Err(error) => {
+                            self.error("Could not automatically remove the completed entry", &error)
+                        }
+                    }
+                }
+                entry.row.remove(&entry.primary);
+                entry.row.remove(&entry.cancel);
+                entry.row.remove(&entry.progress);
+                let history = history::HistoryEntry {
+                    id: Some(job.id().into()),
+                    name: entry.row.title().to_string(),
+                    status: format!("Saved to {}", path.display()),
+                    recipe: Some(job.recipe()),
+                    path: Some(path),
+                };
+                let history_store = history::HistoryStore::new(history::default_path());
+                match history_store.append(history.clone()) {
+                    Ok(()) => {
+                        if let Err(error) = job.forget(&store) {
+                            self.error("Could not finish saving download history", &error);
+                        }
+                        self.attach_history(&entry.row, history);
+                    }
+                    Err(error) => {
+                        entry.row.set_widget_name("shelter-completed");
+                        entry.row.set_subtitle(&format!(
+                            "{} · Could not save history: {error}",
+                            history.status
+                        ));
+                        if let Some(path) = history.downloaded_path() {
+                            crate::add_open_button(&entry.row, path);
+                        }
+                    }
+                }
                 self.invalidate();
             }
         }
         self.pump();
+    }
+
+    fn attach_history(self: &Rc<Self>, row: &adw::ActionRow, entry: history::HistoryEntry) {
+        row.set_widget_name(match entry.outcome() {
+            history::Outcome::Completed => "shelter-completed",
+            history::Outcome::Failed => "shelter-failed",
+            history::Outcome::Cancelled => "shelter-cancelled",
+        });
+        row.set_subtitle(&entry.status);
+        if let Some(path) = entry.downloaded_path() {
+            crate::add_open_button(row, path);
+        }
+        if let Some(recipe) = entry.recipe.clone() {
+            let retry = gtk::Button::builder()
+                .icon_name("view-refresh-symbolic")
+                .tooltip_text("Download again")
+                .valign(gtk::Align::Center)
+                .build();
+            let queue = Rc::downgrade(self);
+            retry.connect_clicked(move |_| {
+                let Some(queue) = queue.upgrade() else {
+                    return;
+                };
+                match recipe.fresh_job() {
+                    Ok(job) => queue.enqueue(job, None, !queue.starts_automatically()),
+                    Err(error) => queue.error("Could not retry the download", &error),
+                }
+            });
+            row.add_suffix(&retry);
+        }
+        let remove = gtk::Button::builder()
+            .icon_name("edit-delete-symbolic")
+            .tooltip_text("Remove entry and keep the file")
+            .valign(gtk::Align::Center)
+            .build();
+        let queue = Rc::downgrade(self);
+        remove.connect_clicked(glib::clone!(
+            #[weak]
+            row,
+            move |_| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.remove_history(&row);
+                }
+            }
+        ));
+        row.add_suffix(&remove);
+        self.history.borrow_mut().push(HistoryRow {
+            row: row.clone(),
+            entry,
+        });
+    }
+
+    fn remove_history(&self, row: &adw::ActionRow) {
+        let entry = self
+            .history
+            .borrow()
+            .iter()
+            .find(|item| &item.row == row)
+            .map(|item| item.entry.clone());
+        if let Some(entry) = entry {
+            match history::HistoryStore::new(history::default_path()).remove(&entry) {
+                Ok(()) => {
+                    self.history.borrow_mut().retain(|item| &item.row != row);
+                    self.remove_row(row);
+                }
+                Err(error) => self.error("Could not remove the history entry", &error),
+            }
+        }
+    }
+
+    fn remove_row(&self, row: &adw::ActionRow) {
+        if let Some(list) = self.list.upgrade() {
+            list.remove(row);
+            if list.first_child().is_none() {
+                if let Some(stack) = self.stack.upgrade() {
+                    stack.set_visible_child_name("empty");
+                }
+            }
+        }
     }
 
     fn display(&self, entry: &Entry, status: Status, text: &str) {
@@ -773,43 +921,50 @@ impl Queue {
             .build();
         auto_row.add_suffix(&auto);
         auto_row.set_activatable_widget(Some(&auto));
+        let clear = gtk::Switch::builder()
+            .active(settings.auto_clear)
+            .valign(gtk::Align::Center)
+            .build();
+        let clear_row = adw::ActionRow::builder()
+            .title("Remove newly completed downloads from the list")
+            .subtitle("Downloaded files are kept")
+            .build();
+        clear_row.add_suffix(&clear);
+        clear_row.set_activatable_widget(Some(&clear));
         group.add(&limit_row);
         group.add(&auto_row);
+        group.add(&clear_row);
         page.add(&group);
         dialog.add(&page);
 
         let queue = self.clone();
-        let update_settings =
-            Rc::new(
-                move |settings: Settings| match settings.save(&queue.settings_path) {
+        let changed = Rc::new(glib::clone!(
+            #[weak]
+            limit,
+            #[weak]
+            auto,
+            #[weak]
+            clear,
+            move || {
+                let updated = Settings {
+                    limit: limit.value_as_int() as u32,
+                    auto_start: auto.is_active(),
+                    auto_clear: clear.is_active(),
+                };
+                match updated.save(&queue.settings_path) {
                     Ok(()) => {
-                        queue.settings.set(settings);
+                        queue.settings.set(updated);
                         queue.pump();
                     }
                     Err(error) => queue.error("Could not save download preferences", &error),
-                },
-            );
-        let update = update_settings.clone();
-        limit.connect_value_changed(glib::clone!(
-            #[weak]
-            auto,
-            move |limit| {
-                update(Settings {
-                    limit: limit.value_as_int() as u32,
-                    auto_start: auto.is_active(),
-                });
+                }
             }
         ));
-        auto.connect_active_notify(glib::clone!(
-            #[weak]
-            limit,
-            move |auto| {
-                update_settings(Settings {
-                    limit: limit.value_as_int() as u32,
-                    auto_start: auto.is_active(),
-                });
-            }
-        ));
+        let update = changed.clone();
+        limit.connect_value_changed(move |_| update());
+        let update = changed.clone();
+        auto.connect_active_notify(move |_| update());
+        clear.connect_active_notify(move |_| changed());
         dialog.present();
     }
 }

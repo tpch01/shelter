@@ -42,34 +42,6 @@ fn build_ui(app: &adw::Application) {
         .build();
     stack.add_named(&scroll, Some("downloads"));
     stack.set_visible_child_name("empty");
-    let mut completed_ids = std::collections::HashSet::new();
-    match history::HistoryStore::new(history::default_path()).load() {
-        Ok(entries) => {
-            if !entries.is_empty() {
-                stack.set_visible_child_name("downloads");
-            }
-            for entry in entries {
-                if let Some(id) = &entry.id {
-                    completed_ids.insert(id.clone());
-                }
-                let row = adw::ActionRow::builder()
-                    .use_markup(false)
-                    .title(&entry.name)
-                    .subtitle(&entry.status)
-                    .build();
-                if let Some(path) = entry.status.strip_prefix("Saved to ") {
-                    add_open_button(&row, PathBuf::from(path));
-                }
-                row.set_widget_name("shelter-history");
-                add_remove_button(&row, entry);
-                list.append(&row);
-            }
-        }
-        Err(error) => {
-            empty.set_description(Some(&format!("Could not read download history: {error}")))
-        }
-    }
-
     let add = gtk::Button::builder()
         .icon_name("list-add-symbolic")
         .tooltip_text("Add Download")
@@ -105,28 +77,11 @@ fn build_ui(app: &adw::Application) {
             let state = item.widget_name();
             let matches_status = match selected_filter.selected() {
                 1 => state == "shelter-active",
-                2 => {
-                    state == "shelter-history"
-                        && item.subtitle().is_some_and(|status| {
-                            status.starts_with("Saved to ") || status == "Completed"
-                        })
-                }
+                2 => state == "shelter-completed",
                 3 => state == "shelter-waiting",
                 4 => state == "shelter-paused",
-                5 => {
-                    state == "shelter-failed"
-                        || (state == "shelter-history"
-                            && item
-                                .subtitle()
-                                .is_some_and(|status| status.starts_with("Failed:")))
-                }
-                6 => {
-                    state == "shelter-cancelled"
-                        || (state == "shelter-history"
-                            && item
-                                .subtitle()
-                                .is_some_and(|status| status.starts_with("Cancelled")))
-                }
+                5 => state == "shelter-failed",
+                6 => state == "shelter-cancelled",
                 _ => true,
             };
             matches_status && item.title().to_lowercase().contains(&query)
@@ -191,7 +146,7 @@ fn build_ui(app: &adw::Application) {
         }
     ));
     let queue = queue::Queue::new(&list, &stack);
-    queue.restore(&completed_ids);
+    queue.restore();
     header.pack_end(&queue.actions());
     let preferences = gtk::Button::builder()
         .icon_name("emblem-system-symbolic")
@@ -200,48 +155,6 @@ fn build_ui(app: &adw::Application) {
     header.pack_end(&preferences);
     let settings_queue = queue.clone();
     preferences.connect_clicked(move |_| settings_queue.show_preferences());
-    let clear = gtk::Button::builder()
-        .icon_name("edit-clear-all-symbolic")
-        .tooltip_text("Clear download history")
-        .build();
-    header.pack_end(&clear);
-    clear.connect_clicked(glib::clone!(
-        #[weak]
-        window,
-        #[weak]
-        list,
-        #[weak]
-        stack,
-        move |_| {
-            match history::HistoryStore::new(history::default_path()).clear() {
-                Ok(()) => {
-                    let mut child = list.first_child();
-                    while let Some(row) = child {
-                        child = row.next_sibling();
-                        if row.widget_name() == "shelter-history" {
-                            list.remove(&row);
-                        }
-                    }
-                    if list.first_child().is_none() {
-                        stack.set_visible_child_name("empty");
-                    }
-                }
-                Err(error) => {
-                    let dialog = gtk::MessageDialog::builder()
-                        .transient_for(&window)
-                        .modal(true)
-                        .message_type(gtk::MessageType::Error)
-                        .buttons(gtk::ButtonsType::Close)
-                        .text("Could not clear download history")
-                        .secondary_text(error.to_string())
-                        .build();
-                    dialog.connect_response(|dialog, _| dialog.close());
-                    dialog.present();
-                }
-            }
-        }
-    ));
-
     add.connect_clicked(glib::clone!(
         #[weak]
         window,
@@ -523,52 +436,6 @@ fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
         return None;
     }
     Some((((total - bytes) as f64 * elapsed) / bytes as f64).ceil() as u64)
-}
-
-fn record_history(row: &adw::ActionRow, id: Option<&str>) -> bool {
-    row.set_widget_name("shelter-history");
-    let status = row
-        .subtitle()
-        .map(|value| value.to_string())
-        .unwrap_or_default();
-    let entry = history::HistoryEntry {
-        id: id.map(str::to_owned),
-        name: row.title().to_string(),
-        status: status.clone(),
-    };
-    match history::HistoryStore::new(history::default_path()).append(entry.clone()) {
-        Ok(()) => {
-            add_remove_button(row, entry);
-            true
-        }
-        Err(error) => {
-            row.set_subtitle(&format!("{status} · Could not save history: {error}"));
-            false
-        }
-    }
-}
-
-fn add_remove_button(row: &adw::ActionRow, entry: history::HistoryEntry) {
-    let button = gtk::Button::builder()
-        .icon_name("user-trash-symbolic")
-        .tooltip_text("Remove from history (keeps the file)")
-        .valign(gtk::Align::Center)
-        .build();
-    button.connect_clicked(glib::clone!(
-        #[weak]
-        row,
-        move |_| {
-            match history::HistoryStore::new(history::default_path()).remove(&entry) {
-                Ok(()) => {
-                    if let Some(list) = row.parent().and_downcast::<gtk::ListBox>() {
-                        list.remove(&row);
-                    }
-                }
-                Err(error) => row.set_subtitle(&format!("Could not remove history entry: {error}")),
-            }
-        }
-    ));
-    row.add_suffix(&button);
 }
 
 fn add_open_button(row: &adw::ActionRow, path: PathBuf) {

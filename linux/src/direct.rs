@@ -38,6 +38,35 @@ pub struct Job {
     pub created_at: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Recipe {
+    source: String,
+    directory: PathBuf,
+    needs_headers: bool,
+    parallel: bool,
+}
+
+impl Recipe {
+    pub fn fresh_job(&self) -> io::Result<Job> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid download source or destination",
+            )
+        };
+        let url = Url::parse(&self.source).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https") || !self.directory.is_absolute() {
+            return Err(invalid());
+        }
+        Ok(Job::new(
+            &url,
+            self.directory.clone(),
+            self.needs_headers,
+            self.parallel,
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum QueueState {
     Waiting,
@@ -124,6 +153,15 @@ impl Job {
             failure: None,
             queue_state: QueueState::Interrupted,
             created_at: gtk::glib::real_time().max(0) as u64,
+        }
+    }
+
+    pub fn recipe(&self) -> Recipe {
+        Recipe {
+            source: self.source.clone(),
+            directory: self.directory.clone(),
+            needs_headers: self.needs_headers,
+            parallel: self.parallel,
         }
     }
 

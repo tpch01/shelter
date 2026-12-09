@@ -10,6 +10,35 @@ pub struct HistoryEntry {
     pub id: Option<String>,
     pub name: String,
     pub status: String,
+    #[serde(default)]
+    pub recipe: Option<crate::direct::Recipe>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Outcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl HistoryEntry {
+    pub fn outcome(&self) -> Outcome {
+        if self.status.starts_with("Failed:") {
+            Outcome::Failed
+        } else if self.status.starts_with("Cancelled") {
+            Outcome::Cancelled
+        } else {
+            Outcome::Completed
+        }
+    }
+
+    pub fn downloaded_path(&self) -> Option<PathBuf> {
+        self.path
+            .clone()
+            .or_else(|| self.status.strip_prefix("Saved to ").map(PathBuf::from))
+    }
 }
 
 pub struct HistoryStore {
@@ -105,6 +134,8 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
             id: None,
+            recipe: None,
+            path: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
@@ -122,6 +153,8 @@ mod tests {
         assert!(store
             .append(HistoryEntry {
                 id: None,
+                recipe: None,
+                path: None,
                 name: "file".into(),
                 status: "Completed".into()
             })
@@ -137,6 +170,8 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
             id: None,
+            recipe: None,
+            path: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
