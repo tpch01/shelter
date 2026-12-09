@@ -38,7 +38,8 @@ Dates are shown when they were recorded.
 The sidebar is visible by default in wide windows. Use the header button to
 toggle it and the sidebar to switch between download states or filter by tag.
 In narrow windows it opens over the table and closes when you choose a view.
-Open **Download Details** to view the original link and live transfer statistics.
+The bottom of the sidebar holds download actions, details, and preferences.
+Open the details to view the original link and live transfer statistics.
 Select several rows to inspect them as a group. Right-click a row or press
 **Shift+F10** for its actions. In the download actions menu, **Edit Selected
 Tags** adds or removes tags in a batch. **Manage Tags** renames or removes

@@ -692,7 +692,7 @@ impl Queue {
             let selected = old
                 .and_then(|tag| names.iter().position(|name| name == &tag))
                 .map_or(0, |index| index as u32 + 1);
-            let values = std::iter::once("All Tags")
+            let values = std::iter::once(ui::ALL_TAGS_LABEL)
                 .chain(names.iter().map(String::as_str))
                 .collect::<Vec<_>>();
             filter.set_model(Some(&gtk::StringList::new(&values)));
@@ -1845,9 +1845,10 @@ impl Queue {
     pub fn actions(self: &Rc<Self>) -> gtk::MenuButton {
         let menu = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
-            .tooltip_text("Download actions")
+            .tooltip_text("Acciones de descarga")
+            .css_classes(["flat"])
             .build();
-        ui::accessible_label(&menu, "Download actions");
+        ui::accessible_label(&menu, "Acciones de descarga");
         let popover = gtk::Popover::new();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
         content.set_margin_top(6);

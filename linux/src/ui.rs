@@ -3,6 +3,8 @@ use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+pub const ALL_TAGS_LABEL: &str = "Todas";
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Filter {
     All,
@@ -65,6 +67,7 @@ impl Library {
             .build();
         accessible_label(&list, "Descargas");
         let add = icon_button("list-add-symbolic", "Agregar descarga");
+        add.add_css_class("suggested-action");
         let empty_add = gtk::Button::with_label("Agregar descarga");
         empty_add.add_css_class("suggested-action");
         empty_add.set_halign(gtk::Align::Center);
@@ -140,11 +143,12 @@ impl Library {
         rates.set_tooltip_text(Some("Velocidad de descarga de archivos. La subida permanece en cero mientras Shelter solo descargue archivos."));
         accessible_label(&rates, "Descarga: 0 KB/s. Subida: 0 KB/s.");
 
-        let row_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row_actions.add_css_class("linked");
+        let row_actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         row_actions.set_valign(gtk::Align::Center);
         let play = icon_button("media-playback-start-symbolic", "Reanudar descargas");
         let clear = icon_button("shelter-completed-symbolic", "Quitar entradas completadas");
+        play.add_css_class("flat");
+        clear.add_css_class("flat");
         for control in [&add, &play, &clear] {
             row_actions.append(control);
         }
@@ -196,7 +200,7 @@ impl Library {
             .selection_mode(gtk::SelectionMode::Single)
             .css_classes(["navigation-sidebar"])
             .build();
-        accessible_label(&navigation, "Download views");
+        accessible_label(&navigation, "Vistas de descargas");
         for (_, name, icon) in Filter::PAGES {
             let item = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             item.set_margin_top(8);
@@ -209,29 +213,45 @@ impl Library {
             navigation.append(&item);
         }
         navigation.select_row(navigation.row_at_index(0).as_ref());
-        let tags = gtk::DropDown::from_strings(&["All Tags"]);
-        accessible_label(&tags, "Filter downloads by tag");
+        let tags = gtk::DropDown::from_strings(&[ALL_TAGS_LABEL]);
+        accessible_label(&tags, "Filtrar descargas por etiqueta");
         tags.set_hexpand(true);
-        let manage_tags = icon_button("emblem-system-symbolic", "Manage Tags");
+        let manage_tags = gtk::Button::with_label("Editar");
+        manage_tags.set_tooltip_text(Some("Gestionar etiquetas"));
+        manage_tags.add_css_class("flat");
+        accessible_label(&manage_tags, "Gestionar etiquetas");
         let tag_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         tag_tools.append(&tags);
         tag_tools.append(&manage_tags);
-        tag_tools.set_margin_start(12);
-        tag_tools.set_margin_end(12);
-        tag_tools.set_margin_bottom(12);
+        let tag_heading = gtk::Label::builder()
+            .label("Etiquetas")
+            .xalign(0.0)
+            .css_classes(["caption-heading", "dim-label"])
+            .build();
+        let tag_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        tag_section.set_margin_start(12);
+        tag_section.set_margin_end(12);
+        tag_section.set_margin_bottom(12);
+        tag_section.append(&tag_heading);
+        tag_section.append(&tag_tools);
         let nav_content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         nav_content.append(&navigation);
-        nav_content.append(&tag_tools);
-        let sidebar_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        sidebar_tools.set_margin_start(12);
-        sidebar_tools.set_margin_end(12);
-        sidebar_tools.set_margin_bottom(12);
-        nav_content.append(&sidebar_tools);
-        let sidebar = gtk::ScrolledWindow::builder()
-            .css_classes(["sidebar"])
+        nav_content.append(&tag_section);
+        let sidebar_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
             .child(&nav_content)
             .build();
+        let sidebar_tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        sidebar_tools.set_margin_start(6);
+        sidebar_tools.set_margin_end(6);
+        sidebar_tools.set_margin_top(6);
+        sidebar_tools.set_margin_bottom(6);
+        let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sidebar.add_css_class("sidebar");
+        sidebar.append(&sidebar_scroll);
+        sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        sidebar.append(&sidebar_tools);
         let split = adw::OverlaySplitView::builder()
             .sidebar(&sidebar)
             .content(&stack)

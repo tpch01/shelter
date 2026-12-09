@@ -47,7 +47,8 @@ fn build_ui(app: &adw::Application) {
     queue.attach_tag_filter(&library);
     queue.attach_header(&library);
     library.sidebar_tools.append(&queue.actions());
-    let details = ui::icon_button("shelter-details-symbolic", "Download Details");
+    let details = ui::icon_button("shelter-details-symbolic", "Detalles de descarga");
+    details.add_css_class("flat");
     details.set_sensitive(false);
     library.sidebar_tools.append(&details);
     list.connect_selected_rows_changed(glib::clone!(
@@ -83,11 +84,10 @@ fn build_ui(app: &adw::Application) {
             }
         }
     ));
-    let preferences = gtk::Button::builder()
-        .icon_name("emblem-system-symbolic")
-        .tooltip_text("Download preferences")
-        .build();
-    ui::accessible_label(&preferences, "Download preferences");
+    let preferences = ui::icon_button("emblem-system-symbolic", "Preferencias de descarga");
+    preferences.add_css_class("flat");
+    preferences.set_hexpand(true);
+    preferences.set_halign(gtk::Align::End);
     library.sidebar_tools.append(&preferences);
     ui::action(
         &window,
@@ -232,6 +232,7 @@ fn build_ui(app: &adw::Application) {
             dialog.present();
         }
     ));
+    gtk::prelude::GtkWindowExt::set_focus(&window, Some(add));
     window.present();
 }
 
