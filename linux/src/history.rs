@@ -166,6 +166,31 @@ mod tests {
     }
 
     #[test]
+    fn restored_history_can_start_a_new_attempt_without_reusing_the_old_record() {
+        let path = path();
+        let store = HistoryStore::new(path.clone());
+        let url = url::Url::parse("https://example.test/file.zip").unwrap();
+        let job = crate::direct::Job::new(&url, path.parent().unwrap().to_owned(), true, true);
+        let record = HistoryEntry {
+            id: Some(job.id().into()),
+            name: "file.zip".into(),
+            status: "Completed".into(),
+            recipe: Some(job.recipe()),
+            path: None,
+            owned_file: None,
+        };
+        store.append(record).unwrap();
+        let saved = store.load().unwrap().pop().unwrap();
+        let retry = saved.recipe.unwrap().fresh_job().unwrap();
+        assert_ne!(job.id(), retry.id());
+        assert_eq!(job.recipe(), retry.recipe());
+        assert!(retry.needs_headers);
+        assert!(retry.parallel);
+        assert!(retry.progress().is_none());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn removes_only_one_matching_entry() {
         let path = path();
         let store = HistoryStore::new(path.clone());
