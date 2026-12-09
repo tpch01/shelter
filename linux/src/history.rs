@@ -10,6 +10,37 @@ pub struct HistoryEntry {
     pub id: Option<String>,
     pub name: String,
     pub status: String,
+    #[serde(default)]
+    pub recipe: Option<crate::direct::Recipe>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub owned_file: Option<crate::direct::OwnedFile>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Outcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl HistoryEntry {
+    pub fn outcome(&self) -> Outcome {
+        if self.status.starts_with("Failed:") {
+            Outcome::Failed
+        } else if self.status.starts_with("Cancelled") {
+            Outcome::Cancelled
+        } else {
+            Outcome::Completed
+        }
+    }
+
+    pub fn downloaded_path(&self) -> Option<PathBuf> {
+        self.path
+            .clone()
+            .or_else(|| self.status.strip_prefix("Saved to ").map(PathBuf::from))
+    }
 }
 
 pub struct HistoryStore {
@@ -42,15 +73,12 @@ impl HistoryStore {
         self.save(&entries)
     }
 
-    pub fn clear(&self) -> io::Result<()> {
-        self.load()?;
-        self.save(&[])
-    }
-
-    pub fn remove(&self, entry: &HistoryEntry) -> io::Result<()> {
+    pub fn remove_entries(&self, removal: &[HistoryEntry]) -> io::Result<()> {
         let mut entries = self.load()?;
-        if let Some(index) = entries.iter().position(|item| item == entry) {
-            entries.remove(index);
+        for entry in removal {
+            if let Some(index) = entries.iter().position(|item| item == entry) {
+                entries.remove(index);
+            }
         }
         self.save(&entries)
     }
@@ -105,6 +133,9 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
             id: None,
+            recipe: None,
+            path: None,
+            owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
@@ -122,12 +153,40 @@ mod tests {
         assert!(store
             .append(HistoryEntry {
                 id: None,
+                recipe: None,
+                path: None,
+                owned_file: None,
                 name: "file".into(),
                 status: "Completed".into()
             })
             .is_err());
-        assert!(store.clear().is_err());
+        assert!(store.remove_entries(&[]).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid json");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn restored_history_can_start_a_new_attempt_without_reusing_the_old_record() {
+        let path = path();
+        let store = HistoryStore::new(path.clone());
+        let url = url::Url::parse("https://example.test/file.zip").unwrap();
+        let job = crate::direct::Job::new(&url, path.parent().unwrap().to_owned(), true, true);
+        let record = HistoryEntry {
+            id: Some(job.id().into()),
+            name: "file.zip".into(),
+            status: "Completed".into(),
+            recipe: Some(job.recipe()),
+            path: None,
+            owned_file: None,
+        };
+        store.append(record).unwrap();
+        let saved = store.load().unwrap().pop().unwrap();
+        let retry = saved.recipe.unwrap().fresh_job().unwrap();
+        assert_ne!(job.id(), retry.id());
+        assert_eq!(job.recipe(), retry.recipe());
+        assert!(retry.needs_headers);
+        assert!(retry.parallel);
+        assert!(retry.progress().is_none());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -137,12 +196,15 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
             id: None,
+            recipe: None,
+            path: None,
+            owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
         store.append(entry.clone()).unwrap();
         store.append(entry.clone()).unwrap();
-        store.remove(&entry).unwrap();
+        store.remove_entries(std::slice::from_ref(&entry)).unwrap();
         assert_eq!(store.load().unwrap(), vec![entry]);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

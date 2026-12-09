@@ -32,6 +32,47 @@ pub struct Job {
     transfer: Option<Transfer>,
     publication: Option<Publication>,
     pub failure: Option<Failure>,
+    #[serde(default)]
+    pub queue_state: QueueState,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Recipe {
+    source: String,
+    directory: PathBuf,
+    needs_headers: bool,
+    parallel: bool,
+}
+
+impl Recipe {
+    pub fn fresh_job(&self) -> io::Result<Job> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid download source or destination",
+            )
+        };
+        let url = Url::parse(&self.source).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https") || !self.directory.is_absolute() {
+            return Err(invalid());
+        }
+        Ok(Job::new(
+            &url,
+            self.directory.clone(),
+            self.needs_headers,
+            self.parallel,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum QueueState {
+    Waiting,
+    Paused,
+    #[default]
+    Interrupted,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,6 +89,14 @@ impl Failure {
             conflict: error.is::<Conflict>(),
             cancelled,
         }
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(&io::Error::other("Download cancelled"), true)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
     }
 
     pub fn status(&self) -> String {
@@ -76,6 +125,81 @@ struct Publication {
     length: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OwnedFile {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+}
+
+impl OwnedFile {
+    fn capture(
+        path: PathBuf,
+        transfer: &Transfer,
+        expected_length: Option<u64>,
+    ) -> io::Result<Option<Self>> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !meta.is_file()
+            || meta.dev() != transfer.device
+            || meta.ino() != transfer.inode
+            || expected_length.is_some_and(|length| meta.len() != length)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The download file was changed or replaced; it was kept",
+            ));
+        }
+        Ok(Some(Self {
+            path,
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        }))
+    }
+
+    pub fn trash(&self) -> io::Result<()> {
+        use gtk::gio::{self, prelude::FileExt};
+        self.remove_with(|path| {
+            gio::File::for_path(path)
+                .trash(gio::Cancellable::NONE)
+                .map_err(io::Error::other)
+        })
+    }
+
+    fn remove_with(&self, remove: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        if !self.path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid download path",
+            ));
+        }
+        match self.path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.dev() == self.device
+                    && meta.ino() == self.inode
+                    && meta.len() == self.length
+                    && (meta.mtime(), meta.mtime_nsec()) == self.modified =>
+            {
+                remove(&self.path)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The download file was changed or replaced; it was kept",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 pub struct Conflict(pub String);
 
 impl std::fmt::Debug for Conflict {
@@ -102,6 +226,17 @@ impl Job {
             transfer: None,
             publication: None,
             failure: None,
+            queue_state: QueueState::Interrupted,
+            created_at: gtk::glib::real_time().max(0) as u64,
+        }
+    }
+
+    pub fn recipe(&self) -> Recipe {
+        Recipe {
+            source: self.source.clone(),
+            directory: self.directory.clone(),
+            needs_headers: self.needs_headers,
+            parallel: self.parallel,
         }
     }
 
@@ -112,6 +247,11 @@ impl Job {
             .unwrap_or_else(|| {
                 download_name(&Url::parse(&self.source).expect("validated source"), None)
             })
+    }
+
+    pub fn progress(&self) -> Option<(u64, Option<u64>)> {
+        let transfer = self.transfer.as_ref()?;
+        (transfer.committed > 0).then_some((transfer.committed, transfer.total))
     }
 
     pub fn id(&self) -> &str {
@@ -159,11 +299,55 @@ impl Job {
         Ok(lock)
     }
 
+    pub fn completed_file(&self, path: &Path) -> Option<OwnedFile> {
+        let publication = self.publication.as_ref()?;
+        if path != self.directory.join(&publication.name) {
+            return None;
+        }
+        OwnedFile::capture(
+            path.to_owned(),
+            self.transfer.as_ref()?,
+            Some(publication.length),
+        )
+        .ok()
+        .flatten()
+    }
+
     pub fn forget(&self, store: &Path) -> io::Result<()> {
+        self.remove(store, false)
+    }
+
+    pub fn remove(&self, store: &Path, trash_data: bool) -> io::Result<()> {
         let _lock = self.lock(store)?;
+        if trash_data {
+            Self::load(&self.record(store))?.trash_payload()?;
+        }
         fs::remove_file(self.record(store))?;
         fs::remove_file(self.record(store).with_extension("lock"))?;
         File::open(store)?.sync_all()
+    }
+
+    fn trash_payload(&self) -> io::Result<()> {
+        let Some(transfer) = &self.transfer else {
+            return Ok(());
+        };
+        let partial = OwnedFile::capture(self.partial(), transfer, None)?;
+        let final_file = if let Some(publication) = &self.publication {
+            let path = self.directory.join(&publication.name);
+            match OwnedFile::capture(path, transfer, Some(publication.length)) {
+                // If a destination blocked publication, it is unrelated to this job.
+                Err(error) if partial.is_some() && error.kind() == io::ErrorKind::InvalidData => {
+                    None
+                }
+                other => other?,
+            }
+        } else {
+            None
+        };
+        for file in [partial, final_file].into_iter().flatten() {
+            file.trash()?;
+        }
+        Ok(())
     }
 
     pub fn load_all(store: &Path) -> io::Result<Vec<io::Result<Self>>> {
@@ -227,6 +411,7 @@ pub struct Controls<'a> {
     pub cancelled: &'a AtomicBool,
     pub paused: &'a (Mutex<bool>, Condvar),
     pub updates: &'a Sender<Update>,
+    pub yield_when_paused: bool,
 }
 
 impl Controls<'_> {
@@ -234,6 +419,9 @@ impl Controls<'_> {
         let (lock, wake) = self.paused;
         let mut paused = lock.lock().unwrap();
         while *paused && !self.cancelled.load(Ordering::Relaxed) {
+            if self.yield_when_paused {
+                return Err(StreamPaused.into());
+            }
             paused = wake.wait(paused).unwrap();
         }
         if self.cancelled.load(Ordering::Relaxed) {
@@ -271,12 +459,17 @@ pub fn download(
     }
     let result = run_attempts(job, store, headers, keep_both, controls);
     if let Err(error) = &result {
-        job.failure = Some(Failure::new(
-            error.as_ref(),
-            controls.cancelled.load(Ordering::Relaxed),
-        ));
-        // The preceding checkpoint remains valid if status metadata cannot be saved.
-        let _ = job.save(store);
+        if paused_error(error.as_ref()) {
+            job.queue_state = QueueState::Paused;
+            job.save(store)?;
+        } else {
+            job.failure = Some(Failure::new(
+                error.as_ref(),
+                controls.cancelled.load(Ordering::Relaxed),
+            ));
+            // The preceding checkpoint remains valid if status metadata cannot be saved.
+            let _ = job.save(store);
+        }
     }
     result
 }
@@ -327,7 +520,9 @@ fn download_attempt(
     keep_both: bool,
     controls: &Controls<'_>,
 ) -> Result<PathBuf> {
-    if controls.cancelled.load(Ordering::Relaxed) {
+    if controls.yield_when_paused {
+        controls.check_stream()?;
+    } else if controls.cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
     }
     if job.publication.is_some() {
@@ -607,6 +802,10 @@ impl std::fmt::Display for StreamPaused {
 
 impl Error for StreamPaused {}
 
+pub fn paused_error(error: &(dyn Error + 'static)) -> bool {
+    error.is::<StreamPaused>()
+}
+
 fn interrupted(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
@@ -880,4 +1079,51 @@ pub fn error_message(error: &(dyn Error + 'static)) -> String {
         };
     }
     error.to_string()
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_partial_data_when_removing_only_the_record() {
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-remove-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        let store = directory.join("records");
+        let url = Url::parse("https://example.test/file").unwrap();
+        let job = Job::new(&url, directory.clone(), false, false);
+        job.save(&store).unwrap();
+        fs::write(job.partial(), b"partial data").unwrap();
+        job.remove(&store, false).unwrap();
+        assert!(Job::load_all(&store).unwrap().is_empty());
+        assert_eq!(fs::read(job.partial()).unwrap(), b"partial data");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_trash_a_replacement_at_the_same_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-replaced-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("file.txt");
+        fs::write(&path, b"original").unwrap();
+        let meta = path.symlink_metadata().unwrap();
+        let owned = OwnedFile {
+            path: path.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        };
+        fs::rename(&path, directory.join("original.txt")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        let result = owned.remove_with(|_| panic!("Trash must not be called for a replacement"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), b"replaced");
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
