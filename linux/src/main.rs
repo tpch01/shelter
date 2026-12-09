@@ -463,4 +463,60 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(contents, b"original");
     }
+
+    #[test]
+    fn cancelling_a_paused_download_unblocks_the_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("file.txt");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new((Mutex::new(true), Condvar::new()));
+        let worker_cancelled = cancelled.clone();
+        let worker_paused = paused.clone();
+        let worker_directory = directory.clone();
+        let (updates, _) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+            let outcome = download(
+                &url,
+                worker_directory,
+                &updates,
+                &worker_cancelled,
+                &worker_paused,
+            );
+            done.send(outcome.is_err()).unwrap();
+        });
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(path.exists(), "download did not start");
+        {
+            let _guard = paused.0.lock().unwrap();
+            cancelled.store(true, Ordering::Relaxed);
+            paused.1.notify_one();
+        }
+        assert!(result.recv_timeout(Duration::from_secs(3)).unwrap());
+        worker.join().unwrap();
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
