@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: String,
     pub status: String,
 }
@@ -28,6 +31,13 @@ impl HistoryStore {
 
     pub fn append(&self, entry: HistoryEntry) -> io::Result<()> {
         let mut entries = self.load()?;
+        if entry.id.as_ref().is_some_and(|id| {
+            entries
+                .iter()
+                .any(|existing| existing.id.as_ref() == Some(id))
+        }) {
+            return Ok(());
+        }
         entries.push(entry);
         self.save(&entries)
     }
@@ -53,8 +63,16 @@ impl HistoryStore {
         fs::create_dir_all(parent)?;
         let temporary = self.path.with_extension("json.tmp");
         let data = serde_json::to_vec(entries).map_err(io::Error::other)?;
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, &self.path)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        fs::rename(temporary, &self.path)?;
+        fs::File::open(parent)?.sync_all()
     }
 }
 
@@ -86,6 +104,7 @@ mod tests {
         let path = path();
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
+            id: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
@@ -102,6 +121,7 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         assert!(store
             .append(HistoryEntry {
+                id: None,
                 name: "file".into(),
                 status: "Completed".into()
             })
@@ -116,6 +136,7 @@ mod tests {
         let path = path();
         let store = HistoryStore::new(path.clone());
         let entry = HistoryEntry {
+            id: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };

@@ -8,7 +8,7 @@ Shelter is an early-stage download manager for Linux, designed to feel at home o
 
 ## Project status
 
-The Linux application in [`linux/`](linux/) is an early prototype. It has not yet been built or tested on Linux. Its current code attempts HTTP and HTTPS downloads to a folder chosen by the user and displays progress. Downloads can be paused while the connection remains open. Completed and cancelled results are saved in the history, but active downloads cannot yet be recovered after restart. Failed downloads may leave partial files. Torrents, media downloads and browser integration have not been ported.
+Shelter supports direct HTTP and HTTPS downloads, including public MediaFire files and folders. It keeps partial files and restores interrupted transfers so they can be resumed or retried. The current build has been tested on macOS. Fedora validation, torrents, media downloads and browser integration are still pending.
 
 RPM, DEB and AppImage packages are planned; there are no Shelter releases available yet.
 
