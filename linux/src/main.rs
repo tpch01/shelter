@@ -42,12 +42,12 @@ fn build_ui(app: &adw::Application) {
                 stack.set_visible_child_name("downloads");
             }
             for entry in entries {
-                list.append(
-                    &adw::ActionRow::builder()
-                        .title(entry.name)
-                        .subtitle(entry.status)
-                        .build(),
-                );
+                let row = adw::ActionRow::builder()
+                    .title(entry.name)
+                    .subtitle(entry.status)
+                    .build();
+                row.set_widget_name("shelter-history");
+                list.append(&row);
             }
         }
         Err(error) => {
@@ -93,6 +93,47 @@ fn build_ui(app: &adw::Application) {
         .default_height(600)
         .content(&content)
         .build();
+    let clear = gtk::Button::builder()
+        .icon_name("edit-clear-all-symbolic")
+        .tooltip_text("Clear download history")
+        .build();
+    header.pack_end(&clear);
+    clear.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        list,
+        #[weak]
+        stack,
+        move |_| {
+            match history::HistoryStore::new(history::default_path()).clear() {
+                Ok(()) => {
+                    let mut child = list.first_child();
+                    while let Some(row) = child {
+                        child = row.next_sibling();
+                        if row.widget_name() == "shelter-history" {
+                            list.remove(&row);
+                        }
+                    }
+                    if list.first_child().is_none() {
+                        stack.set_visible_child_name("empty");
+                    }
+                }
+                Err(error) => {
+                    let dialog = gtk::MessageDialog::builder()
+                        .transient_for(&window)
+                        .modal(true)
+                        .message_type(gtk::MessageType::Error)
+                        .buttons(gtk::ButtonsType::Close)
+                        .text("Could not clear download history")
+                        .secondary_text(error.to_string())
+                        .build();
+                    dialog.connect_response(|dialog, _| dialog.close());
+                    dialog.present();
+                }
+            }
+        }
+    ));
 
     add.connect_clicked(glib::clone!(
         #[weak]
@@ -315,6 +356,7 @@ fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
 }
 
 fn record_history(row: &adw::ActionRow) {
+    row.set_widget_name("shelter-history");
     let status = row
         .subtitle()
         .map(|value| value.to_string())

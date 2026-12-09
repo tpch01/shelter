@@ -29,13 +29,22 @@ impl HistoryStore {
     pub fn append(&self, entry: HistoryEntry) -> io::Result<()> {
         let mut entries = self.load()?;
         entries.push(entry);
+        self.save(&entries)
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
+        self.load()?;
+        self.save(&[])
+    }
+
+    fn save(&self, entries: &[HistoryEntry]) -> io::Result<()> {
         let parent = self
             .path
             .parent()
             .ok_or_else(|| io::Error::other("Invalid history path"))?;
         fs::create_dir_all(parent)?;
         let temporary = self.path.with_extension("json.tmp");
-        let data = serde_json::to_vec(&entries).map_err(io::Error::other)?;
+        let data = serde_json::to_vec(entries).map_err(io::Error::other)?;
         fs::write(&temporary, data)?;
         fs::rename(temporary, &self.path)
     }
@@ -89,6 +98,7 @@ mod tests {
                 status: "Completed".into()
             })
             .is_err());
+        assert!(store.clear().is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid json");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
