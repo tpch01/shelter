@@ -37,6 +37,14 @@ impl HistoryStore {
         self.save(&[])
     }
 
+    pub fn remove(&self, entry: &HistoryEntry) -> io::Result<()> {
+        let mut entries = self.load()?;
+        if let Some(index) = entries.iter().position(|item| item == entry) {
+            entries.remove(index);
+        }
+        self.save(&entries)
+    }
+
     fn save(&self, entries: &[HistoryEntry]) -> io::Result<()> {
         let parent = self
             .path
@@ -100,6 +108,21 @@ mod tests {
             .is_err());
         assert!(store.clear().is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid json");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removes_only_one_matching_entry() {
+        let path = path();
+        let store = HistoryStore::new(path.clone());
+        let entry = HistoryEntry {
+            name: "file.zip".into(),
+            status: "Completed".into(),
+        };
+        store.append(entry.clone()).unwrap();
+        store.append(entry.clone()).unwrap();
+        store.remove(&entry).unwrap();
+        assert_eq!(store.load().unwrap(), vec![entry]);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

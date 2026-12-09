@@ -43,13 +43,14 @@ fn build_ui(app: &adw::Application) {
             }
             for entry in entries {
                 let row = adw::ActionRow::builder()
-                    .title(entry.name)
+                    .title(&entry.name)
                     .subtitle(&entry.status)
                     .build();
                 if let Some(path) = entry.status.strip_prefix("Saved to ") {
                     add_open_button(&row, PathBuf::from(path));
                 }
                 row.set_widget_name("shelter-history");
+                add_remove_button(&row, entry);
                 list.append(&row);
             }
         }
@@ -438,9 +439,33 @@ fn record_history(row: &adw::ActionRow) {
         name: row.title().to_string(),
         status: status.clone(),
     };
-    if let Err(error) = history::HistoryStore::new(history::default_path()).append(entry) {
-        row.set_subtitle(&format!("{status} · Could not save history: {error}"));
+    match history::HistoryStore::new(history::default_path()).append(entry.clone()) {
+        Ok(()) => add_remove_button(row, entry),
+        Err(error) => row.set_subtitle(&format!("{status} · Could not save history: {error}")),
     }
+}
+
+fn add_remove_button(row: &adw::ActionRow, entry: history::HistoryEntry) {
+    let button = gtk::Button::builder()
+        .icon_name("user-trash-symbolic")
+        .tooltip_text("Remove from history (keeps the file)")
+        .valign(gtk::Align::Center)
+        .build();
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        move |_| {
+            match history::HistoryStore::new(history::default_path()).remove(&entry) {
+                Ok(()) => {
+                    if let Some(list) = row.parent().and_downcast::<gtk::ListBox>() {
+                        list.remove(&row);
+                    }
+                }
+                Err(error) => row.set_subtitle(&format!("Could not remove history entry: {error}")),
+            }
+        }
+    ));
+    row.add_suffix(&button);
 }
 
 fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
