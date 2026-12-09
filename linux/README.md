@@ -25,6 +25,32 @@ already exists. **Move Selected Files to Trash…** requires confirmation and
 only handles files Shelter can identify. **Download again** uses the original
 source in new history records and creates a separate transfer.
 
-On Fedora, install Rust, Cargo, pkgconf, GTK 4 and libadwaita development
-packages, then run `cargo run` from this directory. GTK 4 and libadwaita 1.4
-or newer are required. This prototype has not yet been validated on Linux.
+The header has a sidebar toggle, transfer rates, Add, Pause/Resume, Clear
+Completed, traffic profiles, and search. Download speed reflects data received
+by Shelter. Direct file downloads do not send file payloads, so upload is zero.
+Balanced caps aggregate downloads at 25 MiB/s and Quiet at 5 MiB/s. Unlimited
+removes the cap, and Custom accepts a limit in KiB/s.
+
+The table below the header shows the name, status, transfer progress, source,
+speed, and creation date. It scrolls horizontally when the window is narrow.
+Dates are shown when they were recorded.
+
+The sidebar is visible by default in wide windows. Use the header button to
+toggle it and the sidebar to switch between download states or filter by tag.
+In narrow windows it opens over the table and closes when you choose a view.
+The bottom of the sidebar holds download actions, details, and preferences.
+Open the details to view the original link and live transfer statistics.
+Select several rows to inspect them as a group. Right-click a row or press
+**Shift+F10** for its actions. In the download actions menu, **Edit Selected
+Tags** adds or removes tags in a batch. **Manage Tags** renames or removes
+tags throughout the list.
+
+Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
+**Alt+Enter** for details on the current selection.
+
+Install Rust, Cargo, pkgconf, GTK 4, libadwaita 1.4 or newer, and the GLib
+development tools (including `glib-compile-resources`). Run
+`cargo run --locked` from this directory. On Linux, `make install` installs
+the binary, desktop entry and selected icon. Set `PREFIX` and `DESTDIR` to
+choose the installation layout. The GNOME desktop flow still needs validation
+on Fedora.

@@ -15,6 +15,10 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub path: Option<PathBuf>,
     #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
     pub owned_file: Option<crate::direct::OwnedFile>,
 }
 
@@ -58,6 +62,21 @@ impl HistoryStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn load_with_ids(&self) -> io::Result<Vec<HistoryEntry>> {
+        let mut entries = self.load()?;
+        let mut changed = false;
+        for entry in &mut entries {
+            if entry.id.is_none() {
+                entry.id = Some(gtk::glib::uuid_string_random().to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&entries)?;
+        }
+        Ok(entries)
     }
 
     pub fn append(&self, entry: HistoryEntry) -> io::Result<()> {
@@ -135,12 +154,31 @@ mod tests {
             id: None,
             recipe: None,
             path: None,
+            size: None,
+            created_at: 0,
             owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
         };
         store.append(entry.clone()).unwrap();
         assert_eq!(store.load().unwrap(), vec![entry]);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn assigns_distinct_stable_ids_to_legacy_history_entries() {
+        let path = path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            br#"[{"name":"file","status":"Completed"},{"name":"file","status":"Completed"}]"#,
+        )
+        .unwrap();
+        let store = HistoryStore::new(path.clone());
+        let entries = store.load_with_ids().unwrap();
+        assert!(entries.iter().all(|entry| entry.id.is_some()));
+        assert_ne!(entries[0].id, entries[1].id);
+        assert_eq!(entries, store.load_with_ids().unwrap());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -155,6 +193,8 @@ mod tests {
                 id: None,
                 recipe: None,
                 path: None,
+                size: None,
+                created_at: 0,
                 owned_file: None,
                 name: "file".into(),
                 status: "Completed".into()
@@ -177,6 +217,8 @@ mod tests {
             status: "Completed".into(),
             recipe: Some(job.recipe()),
             path: None,
+            size: None,
+            created_at: 0,
             owned_file: None,
         };
         store.append(record).unwrap();
@@ -198,6 +240,8 @@ mod tests {
             id: None,
             recipe: None,
             path: None,
+            size: None,
+            created_at: 0,
             owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),

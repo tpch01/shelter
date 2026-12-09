@@ -1,4 +1,7 @@
-use crate::{direct, estimate_remaining, history, parse_request_headers, report_error, Update};
+use crate::{
+    direct, estimate_remaining, history, parse_request_headers, report_error, tags, traffic, ui,
+    Update,
+};
 use adw::prelude::*;
 use gtk::glib;
 use reqwest::header::HeaderMap;
@@ -24,6 +27,8 @@ struct Settings {
     limit: u32,
     auto_start: bool,
     auto_clear: bool,
+    traffic_mode: traffic::Mode,
+    custom_traffic_kib: u32,
 }
 
 impl Default for Settings {
@@ -32,6 +37,8 @@ impl Default for Settings {
             limit: 3,
             auto_start: true,
             auto_clear: false,
+            traffic_mode: traffic::Mode::Unlimited,
+            custom_traffic_kib: 1024,
         }
     }
 }
@@ -78,6 +85,18 @@ enum Status {
 }
 
 impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting",
+            Self::Active => "Active",
+            Self::Pausing => "Pausing",
+            Self::Paused => "Paused",
+            Self::Cancelling => "Cancelling",
+            Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+        }
+    }
+
     fn holds_slot(self) -> bool {
         matches!(self, Self::Active | Self::Pausing | Self::Cancelling)
     }
@@ -116,7 +135,8 @@ struct Worker {
 
 struct Entry {
     row: adw::ActionRow,
-    progress: gtk::ProgressBar,
+    columns: ui::RowColumns,
+    metrics: Cell<Option<Metrics>>,
     primary: gtk::Button,
     cancel: gtk::Button,
     job: RefCell<direct::Job>,
@@ -153,7 +173,7 @@ impl Entry {
             ),
             Status::Cancelling => (
                 "shelter-active",
-                "process-stop-symbolic",
+                "shelter-cancelled-symbolic",
                 "Cancelling download",
             ),
             Status::Cancelled => (
@@ -167,13 +187,47 @@ impl Entry {
         self.row.set_subtitle(message);
         self.primary.set_icon_name(icon);
         self.primary.set_tooltip_text(Some(label));
+        ui::accessible_label(&self.primary, label);
         self.primary
             .set_sensitive(!matches!(status, Status::Pausing | Status::Cancelling));
         self.cancel.set_visible(matches!(
             status,
             Status::Waiting | Status::Active | Status::Paused
         ));
-        self.progress.set_visible(status.holds_slot());
+        let (glyph, tone) = match status {
+            Status::Waiting => ("shelter-waiting-symbolic", "dim-label"),
+            Status::Active => ("shelter-active-symbolic", "accent"),
+            Status::Paused | Status::Pausing => ("shelter-paused-symbolic", "warning"),
+            Status::Cancelling | Status::Cancelled => ("shelter-cancelled-symbolic", "dim-label"),
+            Status::Failed => ("shelter-failed-symbolic", "error"),
+        };
+        let label = match status {
+            Status::Waiting => "En espera",
+            Status::Active => "Descargando",
+            Status::Pausing => "Pausando",
+            Status::Paused => "Pausado",
+            Status::Cancelling => "Cancelando",
+            Status::Cancelled => "Cancelado",
+            Status::Failed => "Fallido",
+        };
+        self.columns.set_state(label, glyph, tone);
+        if status != Status::Active {
+            let amount = self
+                .metrics
+                .get()
+                .map_or_else(|| glib::format_size(0).to_string(), Metrics::amount);
+            self.columns.set_transfer(&amount, "—", "");
+            if let Some(metrics) = self.metrics.get() {
+                self.columns.progress.set_fraction(
+                    metrics
+                        .total
+                        .filter(|total| *total > 0)
+                        .map_or(0.0, |total| (metrics.bytes as f64 / total as f64).min(1.0)),
+                );
+            }
+        } else {
+            self.columns.set_transfer("—", "—", "");
+        }
     }
 }
 
@@ -183,13 +237,18 @@ struct HistoryRow {
     entry: history::HistoryEntry,
 }
 
+type RowAction = Box<dyn Fn(&Rc<Queue>, &adw::ActionRow)>;
+
 pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
     settings_path: PathBuf,
     settings: Cell<Settings>,
+    traffic: Arc<traffic::Meter>,
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
+    tag_book: RefCell<tags::Book>,
+    tag_filter: glib::WeakRef<gtk::DropDown>,
 }
 
 impl Queue {
@@ -204,14 +263,19 @@ impl Queue {
             stack: stack.downgrade(),
             settings_path,
             settings: Cell::new(settings),
+            traffic: Arc::new(traffic::Meter::new(
+                settings.traffic_mode.rate(settings.custom_traffic_kib),
+            )),
             entries: RefCell::default(),
             history: RefCell::default(),
+            tag_book: RefCell::default(),
+            tag_filter: glib::WeakRef::new(),
         })
     }
 
     pub fn restore(self: &Rc<Self>) {
         let mut completed = std::collections::HashSet::new();
-        match history::HistoryStore::new(history::default_path()).load() {
+        match history::HistoryStore::new(history::default_path()).load_with_ids() {
             Ok(entries) => {
                 for entry in entries {
                     if let Some(id) = &entry.id {
@@ -222,8 +286,10 @@ impl Queue {
                         .title(&entry.name)
                         .build();
                     if let (Some(list), Some(stack)) = (self.list.upgrade(), self.stack.upgrade()) {
-                        self.attach_history(&row, entry);
-                        list.append(&row);
+                        self.attach_context_menu(&row);
+                        let columns = self.make_columns(&row);
+                        self.attach_history(&row, entry, &columns);
+                        list.prepend(&row);
                         stack.set_visible_child_name("downloads");
                     }
                 }
@@ -296,20 +362,20 @@ impl Queue {
         let row = adw::ActionRow::builder()
             .use_markup(false)
             .title(job.name())
+            .title_lines(1)
+            .subtitle_lines(2)
             .build();
-        let progress = gtk::ProgressBar::builder()
-            .width_request(160)
+        let columns = self.make_columns(&row);
+        columns.set_source(Some(job.source()), job.created_at);
+        let primary = gtk::Button::builder()
             .valign(gtk::Align::Center)
+            .css_classes(["flat"])
             .build();
-        let primary = gtk::Button::builder().valign(gtk::Align::Center).build();
-        let cancel = gtk::Button::builder()
-            .icon_name("process-stop-symbolic")
-            .tooltip_text("Cancel download")
-            .valign(gtk::Align::Center)
-            .build();
-        row.add_suffix(&progress);
-        row.add_suffix(&primary);
-        row.add_suffix(&cancel);
+        let cancel = ui::icon_button("shelter-cancelled-symbolic", "Cancel download");
+        cancel.set_valign(gtk::Align::Center);
+        cancel.add_css_class("flat");
+        columns.actions.prepend(&cancel);
+        columns.actions.prepend(&primary);
         let status = status_for(&job, headers.is_some());
         let mut message = match status {
             Status::Waiting => "Waiting in queue".into(),
@@ -336,7 +402,13 @@ impl Queue {
         }
         let entry = Rc::new(Entry {
             row,
-            progress,
+            columns,
+            metrics: Cell::new(job.progress().map(|(bytes, total)| Metrics {
+                bytes,
+                total,
+                speed: None,
+                eta: None,
+            })),
             primary,
             cancel,
             job: RefCell::new(job),
@@ -347,6 +419,7 @@ impl Queue {
             pending_removal: Cell::new(None),
         });
         entry.display(status, &message);
+        self.attach_context_menu(&entry.row);
         let weak_queue = Rc::downgrade(self);
         let weak_entry = Rc::downgrade(&entry);
         entry.primary.connect_clicked(move |_| {
@@ -366,7 +439,7 @@ impl Queue {
                 queue.pump();
             }
         });
-        list.append(&entry.row);
+        list.prepend(&entry.row);
         stack.set_visible_child_name("downloads");
         self.entries.borrow_mut().push(entry);
     }
@@ -400,7 +473,7 @@ impl Queue {
         }
         *entry.job.borrow_mut() = job.clone();
         self.display(entry, Status::Active, "Starting…");
-        entry.progress.set_fraction(0.0);
+        entry.columns.progress.set_fraction(0.0);
         let headers = entry.headers.borrow().clone().unwrap_or_default();
         let cancelled = Arc::new(AtomicBool::new(false));
         let paused = Arc::new((Mutex::new(false), Condvar::new()));
@@ -410,12 +483,14 @@ impl Queue {
         });
         let keep_both = entry.keep_both.get();
         let (sender, receiver) = mpsc::channel();
+        let traffic = self.traffic.clone();
         std::thread::spawn(move || {
             let controls = direct::Controls {
                 updates: &sender,
                 cancelled: &cancelled,
                 paused: &paused,
                 yield_when_paused: true,
+                traffic: Some(&traffic),
             };
             let result = direct::download(
                 &mut job,
@@ -508,6 +583,7 @@ impl Queue {
                 if self.settings.get().auto_clear {
                     match job.forget(&store) {
                         Ok(()) => {
+                            self.remove_tags(&[job.id().to_owned()]);
                             self.remove_row(&entry.row);
                             self.pump();
                             return;
@@ -517,14 +593,15 @@ impl Queue {
                         }
                     }
                 }
-                entry.row.remove(&entry.primary);
-                entry.row.remove(&entry.cancel);
-                entry.row.remove(&entry.progress);
+                entry.columns.actions.remove(&entry.primary);
+                entry.columns.actions.remove(&entry.cancel);
                 let history = history::HistoryEntry {
                     id: Some(job.id().into()),
                     name: entry.row.title().to_string(),
                     status: format!("Saved to {}", path.display()),
                     recipe: Some(job.recipe()),
+                    size: job.progress().map(|(bytes, _)| bytes).or(Some(0)),
+                    created_at: job.created_at,
                     owned_file: job.completed_file(&path),
                     path: Some(path),
                 };
@@ -534,7 +611,7 @@ impl Queue {
                         if let Err(error) = job.forget(&store) {
                             self.error("Could not finish saving download history", &error);
                         }
-                        self.attach_history(&entry.row, history);
+                        self.attach_history(&entry.row, history, &entry.columns);
                     }
                     Err(error) => {
                         entry.row.set_widget_name("shelter-completed");
@@ -542,9 +619,13 @@ impl Queue {
                             "{} · Could not save history: {error}",
                             history.status
                         ));
-                        if let Some(path) = history.downloaded_path() {
-                            crate::add_open_button(&entry.row, path);
-                        }
+                        entry.columns.set_state(
+                            "Completado",
+                            "shelter-completed-symbolic",
+                            "success",
+                        );
+                        entry.columns.progress.set_fraction(1.0);
+                        self.attach_open(&entry.columns, &history);
                     }
                 }
                 self.invalidate();
@@ -553,50 +634,705 @@ impl Queue {
         self.pump();
     }
 
-    fn attach_history(self: &Rc<Self>, row: &adw::ActionRow, entry: history::HistoryEntry) {
-        row.set_widget_name(match entry.outcome() {
-            history::Outcome::Completed => "shelter-completed",
-            history::Outcome::Failed => "shelter-failed",
-            history::Outcome::Cancelled => "shelter-cancelled",
-        });
-        row.set_subtitle(&entry.status);
-        if let Some(path) = entry.downloaded_path() {
-            crate::add_open_button(row, path);
+    pub fn attach_tag_filter(self: &Rc<Self>, library: &ui::Library) {
+        self.tag_filter.set(Some(&library.tags));
+        let result = tags::Store::user().load();
+        match result {
+            Ok(book) => *self.tag_book.borrow_mut() = book,
+            Err(error) => self.error("Could not load tags", &error),
         }
-        if let Some(recipe) = entry.recipe.clone() {
-            let retry = gtk::Button::builder()
-                .icon_name("view-refresh-symbolic")
-                .tooltip_text("Download again")
-                .valign(gtk::Align::Center)
-                .build();
-            let queue = Rc::downgrade(self);
-            retry.connect_clicked(move |_| {
-                let Some(queue) = queue.upgrade() else {
-                    return;
-                };
-                match recipe.fresh_job() {
-                    Ok(job) => queue.enqueue(job, None, !queue.starts_automatically()),
-                    Err(error) => queue.error("Could not retry the download", &error),
-                }
-            });
-            row.add_suffix(&retry);
-        }
-        let remove = gtk::Button::builder()
-            .icon_name("edit-delete-symbolic")
-            .tooltip_text("Remove entry and keep the file")
-            .valign(gtk::Align::Center)
-            .build();
+        self.refresh_tags();
         let queue = Rc::downgrade(self);
-        remove.connect_clicked(glib::clone!(
+        library.set_tag_filter(move |row| {
+            let Some(queue) = queue.upgrade() else {
+                return true;
+            };
+            let Some(filter) = queue.tag_filter.upgrade() else {
+                return true;
+            };
+            if filter.selected() == 0 || filter.selected() == gtk::INVALID_LIST_POSITION {
+                return true;
+            }
+            let Some(selected) = dropdown_text(&filter) else {
+                return true;
+            };
+            queue.tags_for_row(row).iter().any(|tag| tag == &selected)
+        });
+        let queue = Rc::downgrade(self);
+        library.manage_tags.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.manage_tags();
+            }
+        });
+    }
+
+    fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
+        if let Some(entry) = self.find_transfer(row) {
+            return Some(entry.job.borrow().id().to_owned());
+        }
+        self.find_history(row)?.id
+    }
+
+    fn tags_for_id(&self, id: Option<&str>) -> Vec<String> {
+        id.map_or_else(Vec::new, |id| {
+            self.tag_book.borrow().for_download(id).to_vec()
+        })
+    }
+
+    fn tags_for_row(&self, row: &adw::ActionRow) -> Vec<String> {
+        self.tags_for_id(self.tag_id(row).as_deref())
+    }
+
+    fn refresh_tags(&self) {
+        if let Some(filter) = self.tag_filter.upgrade() {
+            let old = (filter.selected() != 0)
+                .then(|| dropdown_text(&filter))
+                .flatten();
+            let names = self.tag_book.borrow().names();
+            let selected = old
+                .and_then(|tag| names.iter().position(|name| name == &tag))
+                .map_or(0, |index| index as u32 + 1);
+            let values = std::iter::once(ui::ALL_TAGS_LABEL)
+                .chain(names.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            filter.set_model(Some(&gtk::StringList::new(&values)));
+            filter.set_selected(selected);
+        }
+        self.invalidate();
+    }
+
+    fn update_tags(&self, operation: impl FnOnce(&mut tags::Book)) -> bool {
+        match tags::Store::user().update(operation) {
+            Ok(book) => {
+                *self.tag_book.borrow_mut() = book;
+                self.refresh_tags();
+                true
+            }
+            Err(error) => {
+                self.error("Could not save tags", &error);
+                false
+            }
+        }
+    }
+
+    fn remove_tags(&self, ids: &[String]) {
+        if ids
+            .iter()
+            .any(|id| !self.tag_book.borrow().for_download(id).is_empty())
+        {
+            self.update_tags(|book| book.remove_downloads(ids));
+        }
+    }
+
+    fn selected_actions(&self) -> Vec<adw::ActionRow> {
+        self.selected_rows()
+            .into_iter()
+            .filter_map(|row| row.downcast::<adw::ActionRow>().ok())
+            .collect()
+    }
+
+    fn edit_tags(self: &Rc<Self>, rows: Vec<adw::ActionRow>) {
+        let ids = rows
+            .iter()
+            .filter_map(|row| self.tag_id(row))
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(parent) = self.parent() else {
+            return;
+        };
+        let dialog = gtk::Dialog::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .title("Edit Tags")
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let save = dialog.add_button("Save", gtk::ResponseType::Accept);
+        save.add_css_class("suggested-action");
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        let area = dialog.content_area();
+        area.set_spacing(10);
+        area.set_margin_start(18);
+        area.set_margin_end(18);
+        area.set_margin_top(12);
+        area.set_margin_bottom(12);
+        let operation = gtk::DropDown::from_strings(&["Add Tags", "Remove Tags"]);
+        ui::accessible_label(&operation, "Tag operation");
+        if ids.len() > 1 {
+            area.append(&operation);
+        }
+        let input = gtk::Entry::builder()
+            .width_chars(30)
+            .activates_default(true)
+            .placeholder_text("Work, Archive")
+            .build();
+        if ids.len() == 1 {
+            input.set_text(&self.tag_book.borrow().for_download(&ids[0]).join(", "));
+        }
+        let help = gtk::Label::builder()
+            .label("Separate tags with commas.")
+            .xalign(0.0)
+            .build();
+        ui::accessible_label(&input, "Tags separated by commas");
+        area.append(&help);
+        area.append(&input);
+        let validation = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["error"])
+            .build();
+        area.append(&validation);
+        let queue = self.clone();
+        dialog.connect_response(glib::clone!(
+            #[weak]
+            input,
+            #[weak]
+            validation,
+            move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    let labels = match tags::parse(&input.text()) {
+                        Ok(labels) => labels,
+                        Err(error) => {
+                            validation.set_text(&error);
+                            input.grab_focus();
+                            return;
+                        }
+                    };
+                    let edit = if ids.len() == 1 {
+                        tags::Edit::Replace
+                    } else if operation.selected() == 0 {
+                        tags::Edit::Add
+                    } else {
+                        tags::Edit::Remove
+                    };
+                    if !queue.update_tags(|book| book.edit(&ids, &labels, edit)) {
+                        return;
+                    }
+                }
+                dialog.close();
+            }
+        ));
+        dialog.present();
+        input.grab_focus();
+    }
+
+    fn manage_tags(self: &Rc<Self>) {
+        let Some(parent) = self.parent() else {
+            return;
+        };
+        let names = self.tag_book.borrow().names();
+        if names.is_empty() {
+            report_error(
+                &parent,
+                "No Tags",
+                "Select a download and use Edit Tags to create a tag.",
+            );
+            return;
+        }
+        let values = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let dialog = gtk::Dialog::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .title("Manage Tags")
+            .build();
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let delete = dialog.add_button("Remove From All Downloads", gtk::ResponseType::Other(1));
+        delete.add_css_class("destructive-action");
+        dialog.add_button("Rename", gtk::ResponseType::Accept);
+        let area = dialog.content_area();
+        area.set_spacing(10);
+        area.set_margin_start(18);
+        area.set_margin_end(18);
+        area.set_margin_top(12);
+        area.set_margin_bottom(12);
+        let select = gtk::DropDown::from_strings(&values);
+        ui::accessible_label(&select, "Existing tag");
+        let input = gtk::Entry::builder()
+            .placeholder_text("New tag name")
+            .build();
+        ui::accessible_label(&input, "New tag name");
+        let validation = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["error"])
+            .build();
+        area.append(&select);
+        area.append(&input);
+        area.append(&validation);
+        let queue = self.clone();
+        dialog.connect_response(glib::clone!(
+            #[weak]
+            select,
+            #[weak]
+            input,
+            #[weak]
+            validation,
+            move |dialog, response| {
+                if let Some(current) = dropdown_text(&select) {
+                    let saved = match response {
+                        gtk::ResponseType::Accept => {
+                            let Ok(labels) = tags::parse(&input.text()) else {
+                                validation.set_text("Enter a name of up to 40 characters.");
+                                input.grab_focus();
+                                return;
+                            };
+                            if labels.len() != 1 {
+                                validation.set_text("Enter one tag name.");
+                                input.grab_focus();
+                                return;
+                            }
+                            queue.update_tags(|book| book.rename(&current, &labels[0]))
+                        }
+                        gtk::ResponseType::Other(1) => {
+                            queue.update_tags(|book| book.remove_name(&current))
+                        }
+                        _ => true,
+                    };
+                    if !saved {
+                        return;
+                    }
+                }
+                dialog.close();
+            }
+        ));
+        dialog.present();
+        select.grab_focus();
+    }
+
+    fn make_columns(self: &Rc<Self>, row: &adw::ActionRow) -> ui::RowColumns {
+        let columns = ui::RowColumns::new(row);
+        let more = ui::icon_button("view-more-symbolic", "Download Row Actions");
+        more.add_css_class("flat");
+        let queue = Rc::downgrade(self);
+        more.connect_clicked(glib::clone!(
             #[weak]
             row,
             move |_| {
                 if let Some(queue) = queue.upgrade() {
-                    queue.remove_history(&row);
+                    queue.context_menu(&row, None);
                 }
             }
         ));
-        row.add_suffix(&remove);
+        columns.actions.append(&more);
+        columns
+    }
+
+    fn attach_open(self: &Rc<Self>, columns: &ui::RowColumns, entry: &history::HistoryEntry) {
+        if let Some(path) = entry.downloaded_path() {
+            let button = ui::icon_button("document-open-symbolic", "Open downloaded file");
+            button.set_valign(gtk::Align::Center);
+            button.add_css_class("flat");
+            let queue = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.open_path(&path);
+                }
+            });
+            columns.actions.prepend(&button);
+        }
+    }
+
+    fn open_path(&self, path: &Path) {
+        if !path.exists() {
+            self.error(
+                "Could not open the downloaded file",
+                &io::Error::other("The file no longer exists."),
+            );
+            return;
+        }
+        ui::open_file(path, self.parent().as_ref());
+    }
+
+    fn find_transfer(&self, row: &adw::ActionRow) -> Option<Rc<Entry>> {
+        self.entries
+            .borrow()
+            .iter()
+            .find(|entry| &entry.row == row)
+            .cloned()
+    }
+
+    fn find_history(&self, row: &adw::ActionRow) -> Option<history::HistoryEntry> {
+        self.history
+            .borrow()
+            .iter()
+            .find(|entry| &entry.row == row)
+            .map(|entry| entry.entry.clone())
+    }
+
+    fn detail_for(&self, row: &adw::ActionRow) -> Option<ui::Detail> {
+        let name = row.title().to_string();
+        if let Some(transfer) = self.find_transfer(row) {
+            let job = transfer.job.borrow();
+            let status = transfer.status.get();
+            let metrics = transfer.metrics.get();
+            let progress = metrics.and_then(|metrics| {
+                metrics.total.filter(|total| *total > 0).map(|total| {
+                    format!(
+                        "{:.0}%",
+                        100.0 * (metrics.bytes as f64 / total as f64).min(1.0)
+                    )
+                })
+            });
+            return Some(ui::Detail {
+                name,
+                state: status.label(),
+                source: Some(job.source().into()),
+                destination: Some(job.directory.clone()),
+                kind: match crate::mediafire::share(&url::Url::parse(job.source()).ok()?) {
+                    Some(_) => "MediaFire file",
+                    None => "Direct download",
+                },
+                amount: metrics.map(Metrics::amount),
+                progress,
+                speed: metrics
+                    .filter(|_| status == Status::Active)
+                    .map(Metrics::speed_text),
+                eta: metrics
+                    .filter(|_| status == Status::Active)
+                    .and_then(|metrics| metrics.eta.map(duration_label)),
+                message: row
+                    .subtitle()
+                    .map(|status| status.to_string())
+                    .filter(|_| status != Status::Active),
+                tags: self.tags_for_id(Some(job.id())),
+                file: None,
+            });
+        }
+        let item = self.find_history(row)?;
+        let file = item.downloaded_path();
+        let destination = file
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                item.recipe
+                    .as_ref()
+                    .map(|recipe| recipe.directory().to_owned())
+            });
+        let source = item
+            .recipe
+            .as_ref()
+            .map(|recipe| recipe.source().to_owned());
+        let kind = match source
+            .as_ref()
+            .and_then(|source| url::Url::parse(source).ok())
+        {
+            Some(url) if crate::mediafire::share(&url).is_some() => "MediaFire file",
+            Some(_) => "Direct download",
+            None => "Download",
+        };
+        let state = match item.outcome() {
+            history::Outcome::Completed => "Completed",
+            history::Outcome::Failed => "Failed",
+            history::Outcome::Cancelled => "Cancelled",
+        };
+        Some(ui::Detail {
+            name,
+            state,
+            source,
+            destination,
+            kind,
+            file,
+            amount: item.size.map(|bytes| glib::format_size(bytes).to_string()),
+            progress: (item.outcome() == history::Outcome::Completed).then(|| "100%".into()),
+            speed: None,
+            eta: None,
+            tags: self.tags_for_id(item.id.as_deref()),
+            message: (item.outcome() != history::Outcome::Completed).then_some(item.status),
+        })
+    }
+
+    pub fn show_selected_details(self: &Rc<Self>) {
+        self.show_details(self.selected_actions());
+    }
+
+    pub fn show_details(self: &Rc<Self>, rows: Vec<adw::ActionRow>) {
+        let Some(parent) = self.parent() else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let batch = rows.len() > 1;
+        let inspector = ui::Inspector::new(&parent, batch);
+        let update = {
+            let queue = Rc::downgrade(self);
+            let rows = rows.clone();
+            move || {
+                queue.upgrade().map(|queue| {
+                    rows.iter()
+                        .filter_map(|row| queue.detail_for(row))
+                        .collect::<Vec<_>>()
+                })
+            }
+        };
+        inspector.bind(update);
+        if batch {
+            for (label, action) in [
+                ("Pause", BatchAction::Pause),
+                ("Resume", BatchAction::Resume),
+                ("Cancel", BatchAction::Cancel),
+                ("Retry", BatchAction::Retry),
+            ] {
+                let queue = Rc::downgrade(self);
+                let rows = rows.clone();
+                let button = gtk::Button::with_label(label);
+                inspector.add_action(&button);
+                let action_queue = queue.clone();
+                let action_rows = rows.clone();
+                button.connect_clicked(move |_| {
+                    if let Some(queue) = action_queue.upgrade() {
+                        let entries = action_rows
+                            .iter()
+                            .filter_map(|row| queue.find_transfer(row))
+                            .filter(|entry| action.applies(entry.status.get()))
+                            .collect();
+                        queue.apply_targets(action, entries);
+                    }
+                });
+                inspector.when_updated(move |_| {
+                    button.set_sensitive(queue.upgrade().is_some_and(|queue| {
+                        rows.iter()
+                            .filter_map(|row| queue.find_transfer(row))
+                            .any(|entry| action.applies(entry.status.get()))
+                    }));
+                });
+            }
+        } else {
+            for (label, action) in [
+                ("Open File", FileAction::Open),
+                ("Show in Folder", FileAction::Reveal),
+                ("Copy Source URL", FileAction::Copy),
+            ] {
+                let queue = Rc::downgrade(self);
+                let row = rows[0].clone();
+                let button = gtk::Button::with_label(label);
+                inspector.add_action(&button);
+                button.connect_clicked(move |_| {
+                    if let Some(queue) = queue.upgrade() {
+                        queue.file_action(&row, action);
+                    }
+                });
+                inspector.when_updated(move |details| {
+                    button.set_sensitive(
+                        details
+                            .first()
+                            .is_some_and(|detail| action.available(detail)),
+                    );
+                });
+            }
+        }
+        let edit = gtk::Button::with_label("Edit Tags…");
+        inspector.add_action(&edit);
+        let queue = Rc::downgrade(self);
+        edit.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.edit_tags(rows.clone());
+            }
+        });
+        inspector.present();
+    }
+
+    fn file_action(&self, row: &adw::ActionRow, action: FileAction) {
+        let Some(detail) = self.detail_for(row) else {
+            return;
+        };
+        match (action, detail.file, detail.source) {
+            (FileAction::Open, Some(path), _) => self.open_path(&path),
+            (FileAction::Reveal, Some(path), _) => ui::reveal_file(path, self.parent()),
+            (FileAction::Copy, _, Some(source)) => row.clipboard().set_text(&source),
+            _ => {}
+        }
+    }
+
+    fn attach_context_menu(self: &Rc<Self>, row: &adw::ActionRow) {
+        let click = gtk::GestureClick::builder().button(3).build();
+        let queue = Rc::downgrade(self);
+        click.connect_pressed(glib::clone!(
+            #[weak]
+            row,
+            move |click, _, x, y| {
+                if let Some(queue) = queue.upgrade() {
+                    click.set_state(gtk::EventSequenceState::Claimed);
+                    queue.context_menu(&row, Some((x as i32, y as i32)));
+                }
+            }
+        ));
+        row.add_controller(click);
+        let key = gtk::EventControllerKey::new();
+        let queue = Rc::downgrade(self);
+        key.connect_key_pressed(glib::clone!(
+            #[weak]
+            row,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, modifiers| {
+                if key == gtk::gdk::Key::Menu
+                    || (key == gtk::gdk::Key::F10
+                        && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK))
+                {
+                    if let Some(queue) = queue.upgrade() {
+                        queue.context_menu(&row, None);
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        row.add_controller(key);
+    }
+
+    fn context_menu(self: &Rc<Self>, row: &adw::ActionRow, location: Option<(i32, i32)>) {
+        let Some(detail) = self.detail_for(row) else {
+            return;
+        };
+        let popover = gtk::Popover::new();
+        popover.set_parent(row);
+        popover.connect_closed(|popover| popover.unparent());
+        if let Some((x, y)) = location {
+            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x, y, 1, 1)));
+        }
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        content.set_margin_top(6);
+        content.set_margin_bottom(6);
+        content.set_margin_start(6);
+        content.set_margin_end(6);
+        let queue = Rc::downgrade(self);
+        let add = |label: &str, handler: RowAction| {
+            let button = gtk::Button::with_label(label);
+            button.add_css_class("flat");
+            let queue = queue.clone();
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                popover,
+                #[weak]
+                row,
+                move |_| {
+                    popover.popdown();
+                    if let Some(queue) = queue.upgrade() {
+                        handler(&queue, &row);
+                    }
+                }
+            ));
+            content.append(&button);
+        };
+        add(
+            "Details",
+            Box::new(|queue, row| queue.show_details(vec![row.clone()])),
+        );
+        add(
+            "Edit Tags…",
+            Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
+        );
+        for (label, action) in [
+            ("Open File", FileAction::Open),
+            ("Show in Folder", FileAction::Reveal),
+            ("Copy Source URL", FileAction::Copy),
+        ] {
+            if action.available(&detail) {
+                add(
+                    label,
+                    Box::new(move |queue, row| queue.file_action(row, action)),
+                );
+            }
+        }
+        if let Some(entry) = self.find_transfer(row) {
+            for (label, action) in [
+                ("Pause", BatchAction::Pause),
+                ("Resume", BatchAction::Resume),
+                ("Cancel", BatchAction::Cancel),
+                ("Retry", BatchAction::Retry),
+            ] {
+                if action.applies(entry.status.get()) {
+                    add(
+                        label,
+                        Box::new(move |queue, row| {
+                            if let Some(entry) = queue.find_transfer(row) {
+                                queue.apply_targets(action, VecDeque::from([entry]));
+                            }
+                        }),
+                    );
+                }
+            }
+            add(
+                "Remove Entry",
+                Box::new(|queue, row| {
+                    if let Some(entry) = queue.find_transfer(row) {
+                        queue.remove_transfers(vec![entry], false);
+                    }
+                }),
+            );
+        } else if let Some(item) = self.find_history(row) {
+            if let Some(recipe) = item.recipe {
+                add(
+                    "Download Again",
+                    Box::new(move |queue, _| queue.redownload(&recipe)),
+                );
+            }
+            add(
+                "Remove Entry",
+                Box::new(|queue, row| queue.remove_history(row)),
+            );
+        }
+        popover.set_child(Some(&content));
+        popover.popup();
+    }
+
+    fn redownload(self: &Rc<Self>, recipe: &direct::Recipe) {
+        match recipe.fresh_job() {
+            Ok(job) => self.enqueue(job, None, !self.starts_automatically()),
+            Err(error) => self.error("Could not retry the download", &error),
+        }
+    }
+
+    fn attach_history(
+        self: &Rc<Self>,
+        row: &adw::ActionRow,
+        entry: history::HistoryEntry,
+        columns: &ui::RowColumns,
+    ) {
+        let outcome = entry.outcome();
+        let (key, label, icon, tone) = match outcome {
+            history::Outcome::Completed => (
+                "shelter-completed",
+                "Completado",
+                "shelter-completed-symbolic",
+                "success",
+            ),
+            history::Outcome::Failed => (
+                "shelter-failed",
+                "Fallido",
+                "shelter-failed-symbolic",
+                "error",
+            ),
+            history::Outcome::Cancelled => (
+                "shelter-cancelled",
+                "Cancelado",
+                "shelter-cancelled-symbolic",
+                "dim-label",
+            ),
+        };
+        row.set_widget_name(key);
+        row.set_subtitle(&entry.status);
+        row.set_title_lines(1);
+        row.set_subtitle_lines(1);
+        columns.set_state(label, icon, tone);
+        columns.set_source(
+            entry.recipe.as_ref().map(direct::Recipe::source),
+            entry.created_at,
+        );
+        columns
+            .progress
+            .set_fraction(if outcome == history::Outcome::Completed {
+                1.0
+            } else {
+                0.0
+            });
+        let amount = entry
+            .size
+            .map_or_else(|| "—".into(), |bytes| glib::format_size(bytes).to_string());
+        columns.set_transfer(&amount, "—", "");
+        self.attach_open(columns, &entry);
         self.history.borrow_mut().push(HistoryRow {
             row: row.clone(),
             entry,
@@ -642,6 +1378,11 @@ impl Queue {
                 self.history
                     .borrow_mut()
                     .retain(|candidate| !items.iter().any(|item| item.row == candidate.row));
+                let ids = items
+                    .iter()
+                    .filter_map(|item| item.entry.id.clone())
+                    .collect::<Vec<_>>();
+                self.remove_tags(&ids);
                 for item in items {
                     self.remove_row(&item.row);
                 }
@@ -656,6 +1397,7 @@ impl Queue {
                 self.entries
                     .borrow_mut()
                     .retain(|candidate| !Rc::ptr_eq(candidate, entry));
+                self.remove_tags(&[entry.job.borrow().id().to_owned()]);
                 self.remove_row(&entry.row);
                 true
             }
@@ -887,11 +1629,226 @@ impl Queue {
         }
     }
 
+    pub fn attach_header(self: &Rc<Self>, library: &ui::Library) {
+        let play = &library.play;
+        let clear = &library.clear;
+        let queue = Rc::downgrade(self);
+        play.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                let action = if queue.targets(BatchAction::Pause, true).is_empty() {
+                    BatchAction::Resume
+                } else {
+                    BatchAction::Pause
+                };
+                queue.apply(action, true);
+            }
+        });
+        let queue = Rc::downgrade(self);
+        clear.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.apply_removal(RemoveAction::Completed);
+            }
+        });
+
+        let rates = &library.rates;
+        let mut sample_at = Instant::now();
+        let mut received = self.traffic.received();
+        let mut rate = String::from("0 KB/s");
+        let queue = Rc::downgrade(self);
+        glib::timeout_add_local(
+            Duration::from_millis(200),
+            glib::clone!(
+                #[weak]
+                play,
+                #[weak]
+                clear,
+                #[weak]
+                rates,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move || {
+                    let Some(queue) = queue.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let can_pause = !queue.targets(BatchAction::Pause, true).is_empty();
+                    let can_resume = !queue.targets(BatchAction::Resume, true).is_empty();
+                    let (icon, label) = if can_pause {
+                        ("media-playback-pause-symbolic", "Pausar descargas")
+                    } else {
+                        ("media-playback-start-symbolic", "Reanudar descargas")
+                    };
+                    if play.icon_name().as_deref() != Some(icon) {
+                        play.set_icon_name(icon);
+                        play.set_tooltip_text(Some(label));
+                        ui::accessible_label(&play, label);
+                    }
+                    play.set_sensitive(can_pause || can_resume);
+                    clear.set_sensitive(
+                        queue
+                            .history
+                            .borrow()
+                            .iter()
+                            .any(|row| row.entry.outcome() == history::Outcome::Completed),
+                    );
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(sample_at);
+                    if elapsed >= Duration::from_millis(750) {
+                        let total = queue.traffic.received();
+                        let bytes_per_second =
+                            (total.saturating_sub(received) as f64 / elapsed.as_secs_f64()) as u64;
+                        let new_rate = if bytes_per_second == 0 {
+                            "0 KB/s".into()
+                        } else {
+                            format!("{}/s", glib::format_size(bytes_per_second))
+                        };
+                        if rate != new_rate {
+                            rates.set_text(&format!("↓ {new_rate}     ↑ 0 KB/s"));
+                            ui::accessible_label(
+                                &rates,
+                                &format!("Descarga: {new_rate}. Subida: 0 KB/s."),
+                            );
+                            rate = new_rate;
+                        }
+                        sample_at = now;
+                        received = total;
+                    }
+                    glib::ControlFlow::Continue
+                }
+            ),
+        );
+        self.attach_traffic_menu(&library.traffic);
+    }
+
+    fn attach_traffic_menu(self: &Rc<Self>, menu: &gtk::MenuButton) {
+        let popover = gtk::Popover::new();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        content.set_margin_start(6);
+        content.set_margin_end(6);
+        content.set_margin_top(6);
+        content.set_margin_bottom(6);
+        for (mode, label) in [
+            (traffic::Mode::Unlimited, "Sin límite"),
+            (traffic::Mode::Balanced, "Equilibrado · 25 MiB/s"),
+            (traffic::Mode::Quiet, "Silencioso · 5 MiB/s"),
+            (traffic::Mode::Custom, "Personalizado…"),
+        ] {
+            let item = gtk::Button::with_label(label);
+            item.add_css_class("flat");
+            let queue = Rc::downgrade(self);
+            item.connect_clicked(glib::clone!(
+                #[weak]
+                popover,
+                #[weak]
+                menu,
+                move |_| {
+                    popover.popdown();
+                    let Some(queue) = queue.upgrade() else {
+                        return;
+                    };
+                    if mode == traffic::Mode::Custom {
+                        queue.custom_traffic_dialog(&menu);
+                    } else {
+                        queue.select_traffic(&menu, mode, None);
+                    }
+                }
+            ));
+            content.append(&item);
+        }
+        popover.set_child(Some(&content));
+        menu.set_popover(Some(&popover));
+        self.refresh_traffic_label(menu);
+    }
+
+    fn select_traffic(&self, menu: &gtk::MenuButton, mode: traffic::Mode, custom: Option<u32>) {
+        let mut settings = self.settings.get();
+        settings.traffic_mode = mode;
+        if let Some(custom) = custom {
+            settings.custom_traffic_kib = custom;
+        }
+        match settings.save(&self.settings_path) {
+            Ok(()) => {
+                self.settings.set(settings);
+                self.traffic
+                    .set_rate(mode.rate(settings.custom_traffic_kib));
+                self.refresh_traffic_label(menu);
+            }
+            Err(error) => self.error("No se pudo guardar el modo de tráfico", &error),
+        }
+    }
+
+    fn refresh_traffic_label(&self, menu: &gtk::MenuButton) {
+        let settings = self.settings.get();
+        if settings.traffic_mode == traffic::Mode::Unlimited {
+            menu.set_label("∞  Sin límite");
+        } else {
+            menu.set_label(settings.traffic_mode.label());
+        }
+        let rate = settings.traffic_mode.rate(settings.custom_traffic_kib);
+        let description = if rate > 0 {
+            format!(
+                "Modo de tráfico: {}. Límite total: {}/s",
+                settings.traffic_mode.label(),
+                glib::format_size_full(rate, glib::FormatSizeFlags::IEC_UNITS)
+            )
+        } else {
+            "Modo de tráfico: sin límite".into()
+        };
+        menu.set_tooltip_text(Some(&description));
+        ui::accessible_label(menu, &description);
+    }
+
+    fn custom_traffic_dialog(self: &Rc<Self>, menu: &gtk::MenuButton) {
+        let Some(window) = self.parent() else {
+            return;
+        };
+        let dialog = gtk::Dialog::builder()
+            .title("Límite de descarga")
+            .transient_for(&window)
+            .modal(true)
+            .build();
+        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+        dialog.add_button("Aplicar", gtk::ResponseType::Accept);
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        let spin = gtk::SpinButton::with_range(1.0, 1_048_576.0, 1.0);
+        spin.set_value(f64::from(self.settings.get().custom_traffic_kib));
+        spin.set_numeric(true);
+        ui::accessible_label(&spin, "Límite total de descarga en KiB por segundo");
+        let area = dialog.content_area();
+        area.set_spacing(8);
+        area.set_margin_start(16);
+        area.set_margin_end(16);
+        area.set_margin_bottom(16);
+        area.append(&gtk::Label::new(Some("Límite total de descarga (KiB/s)")));
+        area.append(&spin);
+        let queue = self.clone();
+        dialog.connect_response(glib::clone!(
+            #[weak]
+            menu,
+            #[weak]
+            spin,
+            move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    spin.update();
+                    queue.select_traffic(
+                        &menu,
+                        traffic::Mode::Custom,
+                        Some(spin.value_as_int() as u32),
+                    );
+                }
+                dialog.close();
+            }
+        ));
+        dialog.present();
+        spin.grab_focus();
+    }
+
     pub fn actions(self: &Rc<Self>) -> gtk::MenuButton {
         let menu = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
-            .tooltip_text("Download actions")
+            .tooltip_text("Acciones de descarga")
+            .css_classes(["flat"])
             .build();
+        ui::accessible_label(&menu, "Acciones de descarga");
         let popover = gtk::Popover::new();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
         content.set_margin_top(6);
@@ -937,6 +1894,32 @@ impl Queue {
             }
         });
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let edit_tags = gtk::Button::with_label("Edit Selected Tags…");
+        edit_tags.add_css_class("flat");
+        let queue = Rc::downgrade(self);
+        edit_tags.connect_clicked(glib::clone!(
+            #[weak]
+            popover,
+            move |_| {
+                popover.popdown();
+                if let Some(queue) = queue.upgrade() {
+                    queue.edit_tags(queue.selected_actions());
+                }
+            }
+        ));
+        let queue = Rc::downgrade(self);
+        popover.connect_map(glib::clone!(
+            #[weak]
+            edit_tags,
+            move |_| {
+                edit_tags.set_sensitive(
+                    queue
+                        .upgrade()
+                        .is_some_and(|queue| !queue.selected_actions().is_empty()),
+                );
+            }
+        ));
+        content.append(&edit_tags);
         self.add_remove_actions(&popover, &content);
         popover.set_child(Some(&content));
         menu.set_popover(Some(&popover));
@@ -1074,7 +2057,10 @@ impl Queue {
     }
 
     fn apply(self: &Rc<Self>, action: BatchAction, all: bool) {
-        let targets = self.targets(action, all);
+        self.apply_targets(action, self.targets(action, all));
+    }
+
+    fn apply_targets(self: &Rc<Self>, action: BatchAction, targets: VecDeque<Rc<Entry>>) {
         match action {
             BatchAction::Pause => {
                 for entry in targets {
@@ -1151,6 +2137,7 @@ impl Queue {
                     limit: limit.value_as_int() as u32,
                     auto_start: auto.is_active(),
                     auto_clear: clear.is_active(),
+                    ..queue.settings.get()
                 };
                 match updated.save(&queue.settings_path) {
                     Ok(()) => {
@@ -1167,6 +2154,22 @@ impl Queue {
         auto.connect_active_notify(move |_| update());
         clear.connect_active_notify(move |_| changed());
         dialog.present();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FileAction {
+    Open,
+    Reveal,
+    Copy,
+}
+
+impl FileAction {
+    fn available(self, detail: &ui::Detail) -> bool {
+        match self {
+            Self::Open | Self::Reveal => detail.file.is_some(),
+            Self::Copy => detail.source.is_some(),
+        }
     }
 }
 
@@ -1206,6 +2209,24 @@ pub enum Finished {
     Failed(direct::Failure),
 }
 
+#[derive(Clone, Copy)]
+struct Metrics {
+    bytes: u64,
+    total: Option<u64>,
+    speed: Option<f64>,
+    eta: Option<u64>,
+}
+
+fn update_progress_bar(progress: &gtk::ProgressBar, metrics: Metrics) {
+    if let Some(total) = metrics.total.filter(|total| *total > 0) {
+        progress.set_fraction((metrics.bytes as f64 / total as f64).min(1.0));
+        progress.set_text(None);
+    } else {
+        progress.pulse();
+        progress.set_text(Some("In progress"));
+    }
+}
+
 fn show_progress(
     entry: &Entry,
     bytes: u64,
@@ -1213,32 +2234,69 @@ fn show_progress(
     transferred: u64,
     elapsed: Duration,
 ) {
-    let downloaded = bytes as f64 / 1_000_000.0;
     let elapsed = elapsed.as_secs_f64().max(0.001);
-    let speed = transferred as f64 / 1_000_000.0 / elapsed;
-    let status = match total {
-        Some(total) if total > 0 => {
-            let remaining = estimate_remaining(
+    let metrics = Metrics {
+        bytes,
+        total,
+        speed: Some(transferred as f64 / elapsed),
+        eta: total.and_then(|total| {
+            estimate_remaining(
                 transferred,
-                total.saturating_sub(bytes) + transferred,
+                total.saturating_sub(bytes).saturating_add(transferred),
                 elapsed,
             )
-            .map(|seconds| format!(" · ~{seconds}s remaining"))
-            .unwrap_or_default();
-            entry
-                .progress
-                .set_fraction((bytes as f64 / total as f64).min(1.0));
-            format!(
-                "Downloading · {downloaded:.1} of {:.1} MB · {speed:.1} MB/s{remaining}",
-                total as f64 / 1_000_000.0
-            )
-        }
-        _ => {
-            entry.progress.pulse();
-            format!("Downloading · {downloaded:.1} MB · {speed:.1} MB/s")
-        }
+        }),
     };
-    entry.row.set_subtitle(&status);
+    entry.metrics.set(Some(metrics));
+    update_progress_bar(&entry.columns.progress, metrics);
+    let eta = metrics
+        .eta
+        .map_or_else(String::new, |eta| format!("{} left", duration_label(eta)));
+    entry
+        .columns
+        .set_transfer(&metrics.amount(), &metrics.speed_text(), &eta);
+    let mut stats = vec![metrics.amount(), metrics.speed_text()];
+    if let Some(eta) = metrics.eta {
+        stats.push(format!("{} left", duration_label(eta)));
+    }
+    entry
+        .row
+        .set_subtitle(&format!("Downloading\n{}", stats.join("   ·   ")));
+}
+
+impl Metrics {
+    fn amount(self) -> String {
+        let bytes = gtk::glib::format_size(self.bytes);
+        match self.total {
+            Some(total) => format!("{bytes} / {}", gtk::glib::format_size(total)),
+            None => bytes.to_string(),
+        }
+    }
+
+    fn speed_text(self) -> String {
+        self.speed.map_or_else(
+            || "—".into(),
+            |speed| format!("{}/s", gtk::glib::format_size(speed as u64)),
+        )
+    }
+}
+
+fn dropdown_text(dropdown: &gtk::DropDown) -> Option<String> {
+    dropdown
+        .selected_item()?
+        .downcast::<gtk::StringObject>()
+        .ok()
+        .map(|value| value.string().to_string())
+}
+
+fn duration_label(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{} h {} min", seconds / 3600, seconds % 3600 / 60)
+    } else if seconds >= 60 {
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 #[cfg(test)]
@@ -1259,6 +2317,7 @@ mod tests {
             paused: &(Mutex::new(true), Condvar::new()),
             updates: &updates,
             yield_when_paused: true,
+            traffic: None,
         };
         let error =
             direct::download(&mut job, &store, &HeaderMap::new(), false, &controls).unwrap_err();

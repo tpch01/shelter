@@ -47,6 +47,14 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn fresh_job(&self) -> io::Result<Job> {
         let invalid = || {
             io::Error::new(
@@ -231,6 +239,10 @@ impl Job {
         }
     }
 
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
     pub fn recipe(&self) -> Recipe {
         Recipe {
             source: self.source.clone(),
@@ -412,6 +424,7 @@ pub struct Controls<'a> {
     pub paused: &'a (Mutex<bool>, Condvar),
     pub updates: &'a Sender<Update>,
     pub yield_when_paused: bool,
+    pub traffic: Option<&'a crate::traffic::Meter>,
 }
 
 impl Controls<'_> {
@@ -436,6 +449,13 @@ impl Controls<'_> {
         }
         if *self.paused.0.lock().unwrap() {
             return Err(StreamPaused.into());
+        }
+        Ok(())
+    }
+
+    fn account(&self, bytes: usize) -> Result<()> {
+        if let Some(traffic) = self.traffic {
+            traffic.account(bytes, || self.check_stream())?;
         }
         Ok(())
     }
@@ -726,12 +746,19 @@ fn parallel_stream(
             )?
             .ok_or("Server did not return the requested segment")?;
             let mut data = Vec::with_capacity((end - start) as usize);
-            response
-                .take(end - start + 1)
-                .read_to_end(&mut data)
-                .map_err(|error| {
+            let mut response = response.take(end - start + 1);
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                controls.check_stream()?;
+                let count = response.read(&mut buffer).map_err(|error| {
                     NetworkInterrupted(format!("Could not read a download segment: {error}"))
                 })?;
+                if count == 0 {
+                    break;
+                }
+                controls.account(count)?;
+                data.extend_from_slice(&buffer[..count]);
+            }
             if data.len() as u64 != end - start {
                 return Err("Server sent an incomplete or oversized segment".into());
             }
@@ -845,6 +872,11 @@ fn stream(
     loop {
         controls.check_stream()?;
         let read = response.read(&mut buffer);
+        if let Ok(count) = read {
+            if count > 0 {
+                controls.account(count)?;
+            }
+        }
         controls.check_stream()?;
         match read {
             Ok(0) if transfer.total.is_none_or(|expected| *bytes == expected) => return Ok(()),
