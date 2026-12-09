@@ -12,6 +12,5 @@
     <file alias="scalable/actions/shelter-completed-symbolic.svg">icons/symbolic/shelter-completed-symbolic.svg</file>
     <file alias="scalable/actions/shelter-failed-symbolic.svg">icons/symbolic/shelter-failed-symbolic.svg</file>
     <file alias="scalable/actions/shelter-cancelled-symbolic.svg">icons/symbolic/shelter-cancelled-symbolic.svg</file>
-    <file alias="scalable/actions/shelter-details-symbolic.svg">icons/symbolic/shelter-details-symbolic.svg</file>
   </gresource>
 </gresources>

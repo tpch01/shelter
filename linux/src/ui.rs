@@ -1,9 +1,7 @@
 use adw::prelude::*;
 use gtk::glib;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
-
-pub const ALL_TAGS_LABEL: &str = "Todas";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Filter {
@@ -40,12 +38,9 @@ impl Filter {
     }
 }
 
-type RowFilter = Box<dyn Fn(&adw::ActionRow) -> bool>;
-
 pub struct Library {
     pub window: adw::ApplicationWindow,
     pub sidebar_header: adw::HeaderBar,
-    pub sidebar_tools: gtk::Box,
     pub details_split: adw::OverlaySplitView,
     pub details: Rc<DetailsPane>,
     pub rates: gtk::Label,
@@ -55,9 +50,6 @@ pub struct Library {
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
     pub add: gtk::Button,
-    pub tags: gtk::DropDown,
-    pub manage_tags: gtk::Button,
-    extra_filter: Rc<RefCell<Option<RowFilter>>>,
 }
 
 impl Library {
@@ -235,46 +227,15 @@ impl Library {
             navigation.append(&item);
         }
         navigation.select_row(navigation.row_at_index(0).as_ref());
-        let tags = gtk::DropDown::from_strings(&[ALL_TAGS_LABEL]);
-        accessible_label(&tags, "Filtrar descargas por etiqueta");
-        tags.set_hexpand(true);
-        let manage_tags = gtk::Button::with_label("Editar");
-        manage_tags.set_tooltip_text(Some("Gestionar etiquetas"));
-        manage_tags.add_css_class("flat");
-        accessible_label(&manage_tags, "Gestionar etiquetas");
-        let tag_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        tag_tools.append(&tags);
-        tag_tools.append(&manage_tags);
-        let tag_heading = gtk::Label::builder()
-            .label("Etiquetas")
-            .xalign(0.0)
-            .css_classes(["caption-heading", "dim-label"])
-            .build();
-        let tag_section = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        tag_section.set_margin_start(12);
-        tag_section.set_margin_end(12);
-        tag_section.set_margin_bottom(12);
-        tag_section.append(&tag_heading);
-        tag_section.append(&tag_tools);
-        let nav_content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        nav_content.append(&navigation);
-        nav_content.append(&tag_section);
         let sidebar_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
-            .child(&nav_content)
+            .child(&navigation)
             .build();
-        let sidebar_tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        sidebar_tools.set_margin_start(6);
-        sidebar_tools.set_margin_end(6);
-        sidebar_tools.set_margin_top(6);
-        sidebar_tools.set_margin_bottom(6);
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.append(&sidebar_header);
         sidebar.append(&search_bar);
         sidebar.append(&sidebar_scroll);
-        sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        sidebar.append(&sidebar_tools);
 
         let layout = adw::OverlaySplitView::builder()
             .sidebar(&sidebar)
@@ -336,8 +297,6 @@ impl Library {
         window.add_breakpoint(narrow);
 
         let selected = Rc::new(Cell::new(Filter::All));
-        let extra_filter: Rc<RefCell<Option<RowFilter>>> = Rc::default();
-        let tag_filter = extra_filter.clone();
         list.set_filter_func(glib::clone!(
             #[weak]
             search,
@@ -354,10 +313,6 @@ impl Library {
                         .title()
                         .to_lowercase()
                         .contains(&search.text().trim().to_lowercase())
-                    && tag_filter
-                        .borrow()
-                        .as_ref()
-                        .is_none_or(|filter| filter(item))
             }
         ));
         search.connect_search_changed(glib::clone!(
@@ -401,15 +356,9 @@ impl Library {
             ),
         );
 
-        tags.connect_selected_notify(glib::clone!(
-            #[weak]
-            list,
-            move |_| list.invalidate_filter()
-        ));
         Self {
             window,
             sidebar_header,
-            sidebar_tools,
             details_split,
             details,
             rates,
@@ -419,15 +368,7 @@ impl Library {
             stack,
             list,
             add,
-            tags,
-            manage_tags,
-            extra_filter,
         }
-    }
-
-    pub fn set_tag_filter(&self, filter: impl Fn(&adw::ActionRow) -> bool + 'static) {
-        *self.extra_filter.borrow_mut() = Some(Box::new(filter));
-        self.list.invalidate_filter();
     }
 }
 

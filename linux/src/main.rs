@@ -66,27 +66,11 @@ fn build_ui(app: &adw::Application) {
     let list = &library.list;
     let add = &library.add;
     let queue = queue::Queue::new(&library);
+    queue.load_tags();
     queue.restore();
-    queue.attach_tag_filter(&library);
     queue.attach_header(&library);
     queue.attach_details(&library);
     library.sidebar_header.pack_end(&queue.actions());
-    let details = ui::icon_button("shelter-details-symbolic", "Detalles de descarga");
-    details.add_css_class("flat");
-    details.set_sensitive(false);
-    library.sidebar_tools.append(&details);
-    list.connect_selected_rows_changed(glib::clone!(
-        #[weak]
-        details,
-        move |list| {
-            details.set_sensitive(!list.selected_rows().is_empty());
-        }
-    ));
-    details.connect_clicked(glib::clone!(
-        #[weak]
-        queue,
-        move |_| queue.show_selected_details()
-    ));
     ui::action(
         &window,
         "download-details",
@@ -108,23 +92,20 @@ fn build_ui(app: &adw::Application) {
             }
         }
     ));
-    let preferences = ui::icon_button("emblem-system-symbolic", "Preferencias de descarga");
-    preferences.add_css_class("flat");
-    preferences.set_hexpand(true);
-    preferences.set_halign(gtk::Align::End);
-    library.sidebar_tools.append(&preferences);
     ui::action(
         &window,
-        "preferences",
-        &["<Primary>comma"],
+        "manage-tags",
+        &[],
         glib::clone!(
             #[weak]
             queue,
-            move || queue.show_preferences()
+            move || queue.manage_tags()
         ),
     );
     let settings_queue = queue.clone();
-    preferences.connect_clicked(move |_| settings_queue.show_preferences());
+    ui::action(&window, "preferences", &["<Primary>comma"], move || {
+        settings_queue.show_preferences()
+    });
     add.connect_clicked(glib::clone!(
         #[weak]
         window,

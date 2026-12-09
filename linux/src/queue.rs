@@ -235,7 +235,6 @@ pub struct Queue {
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
     tag_book: RefCell<tags::Book>,
-    tag_filter: glib::WeakRef<gtk::DropDown>,
 }
 
 impl Queue {
@@ -258,7 +257,6 @@ impl Queue {
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
-            tag_filter: glib::WeakRef::new(),
         })
     }
 
@@ -627,36 +625,11 @@ impl Queue {
         self.pump();
     }
 
-    pub fn attach_tag_filter(self: &Rc<Self>, library: &ui::Library) {
-        self.tag_filter.set(Some(&library.tags));
-        let result = tags::Store::user().load();
-        match result {
+    pub fn load_tags(&self) {
+        match tags::Store::user().load() {
             Ok(book) => *self.tag_book.borrow_mut() = book,
             Err(error) => self.error("Could not load tags", &error),
         }
-        self.refresh_tags();
-        let queue = Rc::downgrade(self);
-        library.set_tag_filter(move |row| {
-            let Some(queue) = queue.upgrade() else {
-                return true;
-            };
-            let Some(filter) = queue.tag_filter.upgrade() else {
-                return true;
-            };
-            if filter.selected() == 0 || filter.selected() == gtk::INVALID_LIST_POSITION {
-                return true;
-            }
-            let Some(selected) = dropdown_text(&filter) else {
-                return true;
-            };
-            queue.tags_for_row(row).iter().any(|tag| tag == &selected)
-        });
-        let queue = Rc::downgrade(self);
-        library.manage_tags.connect_clicked(move |_| {
-            if let Some(queue) = queue.upgrade() {
-                queue.manage_tags();
-            }
-        });
     }
 
     fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
@@ -672,33 +645,10 @@ impl Queue {
         })
     }
 
-    fn tags_for_row(&self, row: &adw::ActionRow) -> Vec<String> {
-        self.tags_for_id(self.tag_id(row).as_deref())
-    }
-
-    fn refresh_tags(&self) {
-        if let Some(filter) = self.tag_filter.upgrade() {
-            let old = (filter.selected() != 0)
-                .then(|| dropdown_text(&filter))
-                .flatten();
-            let names = self.tag_book.borrow().names();
-            let selected = old
-                .and_then(|tag| names.iter().position(|name| name == &tag))
-                .map_or(0, |index| index as u32 + 1);
-            let values = std::iter::once(ui::ALL_TAGS_LABEL)
-                .chain(names.iter().map(String::as_str))
-                .collect::<Vec<_>>();
-            filter.set_model(Some(&gtk::StringList::new(&values)));
-            filter.set_selected(selected);
-        }
-        self.invalidate();
-    }
-
     fn update_tags(&self, operation: impl FnOnce(&mut tags::Book)) -> bool {
         match tags::Store::user().update(operation) {
             Ok(book) => {
                 *self.tag_book.borrow_mut() = book;
-                self.refresh_tags();
                 true
             }
             Err(error) => {
@@ -810,7 +760,7 @@ impl Queue {
         input.grab_focus();
     }
 
-    fn manage_tags(self: &Rc<Self>) {
+    pub fn manage_tags(self: &Rc<Self>) {
         let Some(parent) = self.parent() else {
             return;
         };
@@ -1967,6 +1917,20 @@ impl Queue {
         content.set_margin_bottom(6);
         content.set_margin_start(6);
         content.set_margin_end(6);
+        let append_window_action = |label, action| {
+            let button = gtk::Button::builder()
+                .label(label)
+                .action_name(action)
+                .css_classes(["flat"])
+                .build();
+            button.connect_clicked(glib::clone!(
+                #[weak]
+                popover,
+                move |_| popover.popdown()
+            ));
+            content.append(&button);
+            button
+        };
         let actions = [
             ("Pause Selected", BatchAction::Pause, false),
             ("Resume Selected", BatchAction::Resume, false),
@@ -2006,6 +1970,7 @@ impl Queue {
             }
         });
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let details = append_window_action("Detalles de la selección", "win.download-details");
         let edit_tags = gtk::Button::with_label("Edit Selected Tags…");
         edit_tags.add_css_class("flat");
         let queue = Rc::downgrade(self);
@@ -2023,16 +1988,21 @@ impl Queue {
         popover.connect_map(glib::clone!(
             #[weak]
             edit_tags,
+            #[weak]
+            details,
             move |_| {
-                edit_tags.set_sensitive(
-                    queue
-                        .upgrade()
-                        .is_some_and(|queue| !queue.selected_actions().is_empty()),
-                );
+                let has_selection = queue
+                    .upgrade()
+                    .is_some_and(|queue| !queue.selected_actions().is_empty());
+                edit_tags.set_sensitive(has_selection);
+                details.set_sensitive(has_selection);
             }
         ));
         content.append(&edit_tags);
         self.add_remove_actions(&popover, &content);
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        append_window_action("Gestionar etiquetas…", "win.manage-tags");
+        append_window_action("Preferencias de descarga…", "win.preferences");
         popover.set_child(Some(&content));
         menu.set_popover(Some(&popover));
         menu
