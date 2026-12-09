@@ -1844,7 +1844,7 @@ impl Queue {
 
     pub fn actions(self: &Rc<Self>) -> gtk::MenuButton {
         let menu = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
+            .icon_name("open-menu-symbolic")
             .tooltip_text("Acciones de descarga")
             .css_classes(["flat"])
             .build();

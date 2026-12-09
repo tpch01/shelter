@@ -44,6 +44,7 @@ type RowFilter = Box<dyn Fn(&adw::ActionRow) -> bool>;
 
 pub struct Library {
     pub window: adw::ApplicationWindow,
+    pub sidebar_header: adw::HeaderBar,
     pub sidebar_tools: gtk::Box,
     pub rates: gtk::Label,
     pub play: gtk::Button,
@@ -121,18 +122,11 @@ impl Library {
 
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-        let toggle_sidebar = gtk::ToggleButton::builder()
-            .icon_name("shelter-sidebar-symbolic")
-            .tooltip_text("Ocultar barra lateral")
-            .css_classes(["flat"])
-            .build();
-        accessible_label(&toggle_sidebar, "Ocultar barra lateral");
         let title = gtk::Label::builder()
             .label("Todas las descargas")
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["title", "heading"])
             .build();
-        header.pack_start(&toggle_sidebar);
         header.pack_start(&title);
 
         let rates = gtk::Label::builder()
@@ -193,8 +187,22 @@ impl Library {
         narrow_controls.set_margin_end(6);
         narrow_controls.set_margin_bottom(6);
         let toolbar = adw::ToolbarView::new();
+        toolbar.set_hexpand(true);
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&narrow_controls);
+        toolbar.set_content(Some(&stack));
+
+        let sidebar_header = adw::HeaderBar::builder()
+            .title_widget(&adw::WindowTitle::new("Shelter", ""))
+            .centering_policy(adw::CenteringPolicy::Strict)
+            .show_start_title_buttons(false)
+            .show_end_title_buttons(false)
+            .css_classes(["flat"])
+            .build();
+        let sidebar_search = icon_button("edit-find-symbolic", "Buscar descargas");
+        sidebar_search.add_css_class("flat");
+        sidebar_search.set_action_name(Some("win.search-downloads"));
+        sidebar_header.pack_start(&sidebar_search);
 
         let navigation = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
@@ -249,50 +257,30 @@ impl Library {
         sidebar_tools.set_margin_bottom(6);
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.add_css_class("sidebar");
+        sidebar.set_width_request(200);
+        sidebar.append(&sidebar_header);
         sidebar.append(&sidebar_scroll);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         sidebar.append(&sidebar_tools);
-        let split = adw::OverlaySplitView::builder()
-            .sidebar(&sidebar)
-            .content(&stack)
-            .min_sidebar_width(194.0)
-            .max_sidebar_width(225.0)
-            .build();
-        toolbar.set_content(Some(&split));
-        split.connect_show_sidebar_notify(glib::clone!(
-            #[weak]
-            toggle_sidebar,
-            move |split| {
-                let label = if split.shows_sidebar() {
-                    "Ocultar barra lateral"
-                } else {
-                    "Mostrar barra lateral"
-                };
-                toggle_sidebar.set_tooltip_text(Some(label));
-                accessible_label(&toggle_sidebar, label);
-            }
-        ));
-        split
-            .bind_property("show-sidebar", &toggle_sidebar, "active")
-            .bidirectional()
-            .sync_create()
-            .build();
+
+        let layout = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        layout.append(&sidebar);
+        layout.append(&toolbar);
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Shelter")
             .default_width(1160)
             .default_height(620)
-            .width_request(350)
+            .width_request(520)
             .height_request(360)
-            .content(&toolbar)
+            .content(&layout)
             .build();
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
-            850.0,
+            1050.0,
             adw::LengthUnit::Sp,
         ));
-        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
         narrow.connect_apply(glib::clone!(
             #[weak]
@@ -355,16 +343,11 @@ impl Library {
             list,
             #[weak]
             title,
-            #[weak]
-            split,
             move |_, row| {
                 if let Some((filter, name, _)) = Filter::PAGES.get(row.index() as usize) {
                     selected.set(*filter);
                     title.set_text(name);
                     list.invalidate_filter();
-                    if split.is_collapsed() {
-                        split.set_show_sidebar(false);
-                    }
                 }
             }
         ));
@@ -398,6 +381,7 @@ impl Library {
         ));
         Self {
             window,
+            sidebar_header,
             sidebar_tools,
             rates,
             play,
