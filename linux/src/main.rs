@@ -3,6 +3,7 @@ mod direct;
 mod history;
 mod mediafire;
 mod queue;
+mod ui;
 use gtk::glib;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -34,92 +35,12 @@ fn build_ui(app: &adw::Application) {
         window.present();
         return;
     }
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::Multiple)
-        .css_classes(["boxed-list"])
-        .build();
-    let empty = adw::StatusPage::builder()
-        .icon_name("folder-download-symbolic")
-        .title("No Downloads")
-        .description("Add a link to start a download.")
-        .build();
-    let stack = gtk::Stack::new();
-    stack.add_named(&empty, Some("empty"));
-    let scroll = gtk::ScrolledWindow::builder()
-        .child(&list)
-        .vexpand(true)
-        .build();
-    stack.add_named(&scroll, Some("downloads"));
-    stack.set_visible_child_name("empty");
-    let add = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("Add Download")
-        .build();
-    let header = adw::HeaderBar::new();
-    header.pack_start(&add);
-    let search = gtk::SearchEntry::builder()
-        .placeholder_text("Search downloads")
-        .hexpand(true)
-        .build();
-    search.set_margin_start(12);
-    search.set_margin_end(12);
-    search.set_margin_top(12);
-    search.set_margin_bottom(12);
-    let search_filter = search.clone();
-    let filters = gtk::DropDown::from_strings(&[
-        "All downloads",
-        "Active",
-        "Completed",
-        "Waiting",
-        "Paused",
-        "Failed",
-        "Cancelled",
-    ]);
-    filters.set_tooltip_text(Some("Filter downloads by status"));
-    filters.set_margin_start(12);
-    filters.set_margin_end(12);
-    filters.set_margin_bottom(12);
-    let selected_filter = filters.clone();
-    list.set_filter_func(move |row| {
-        let query = search_filter.text().to_lowercase();
-        row.downcast_ref::<adw::ActionRow>().is_some_and(|item| {
-            let state = item.widget_name();
-            let matches_status = match selected_filter.selected() {
-                1 => state == "shelter-active",
-                2 => state == "shelter-completed",
-                3 => state == "shelter-waiting",
-                4 => state == "shelter-paused",
-                5 => state == "shelter-failed",
-                6 => state == "shelter-cancelled",
-                _ => true,
-            };
-            matches_status && item.title().to_lowercase().contains(&query)
-        })
-    });
-    filters.connect_selected_notify(glib::clone!(
-        #[weak]
-        list,
-        move |_| list.invalidate_filter()
-    ));
-    search.connect_search_changed(glib::clone!(
-        #[weak]
-        list,
-        move |_| {
-            list.invalidate_filter();
-        }
-    ));
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.append(&header);
-    content.append(&search);
-    content.append(&filters);
-    content.append(&stack);
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Shelter")
-        .default_width(900)
-        .default_height(600)
-        .content(&content)
-        .build();
+    let library = ui::Library::new(app);
+    let window = library.window.clone();
+    let list = &library.list;
+    let stack = &library.stack;
+    let add = &library.add;
+    let header = &library.header;
     list.connect_row_activated(glib::clone!(
         #[weak]
         window,
@@ -154,7 +75,7 @@ fn build_ui(app: &adw::Application) {
             }
         }
     ));
-    let queue = queue::Queue::new(&list, &stack);
+    let queue = queue::Queue::new(list, stack);
     queue.restore();
     header.pack_end(&queue.actions());
     let preferences = gtk::Button::builder()
