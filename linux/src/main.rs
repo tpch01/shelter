@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const APP_ID: &str = "co.hapy.Harbor.Linux";
 
@@ -198,6 +198,7 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         button.set_sensitive(false);
     });
     let (sender, receiver) = mpsc::channel();
+    let started = Instant::now();
     std::thread::spawn(move || {
         let result = download(&url, directory, &sender, &cancelled, &paused)
             .map_err(|error| error.to_string());
@@ -213,13 +214,17 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
             match update {
                 Update::Progress(bytes, total) => {
                     let downloaded = bytes as f64 / 1_000_000.0;
+                    let speed = downloaded / started.elapsed().as_secs_f64().max(0.001);
                     let status = match total {
                         Some(total) => format!(
-                            "Downloading · {:.1} of {:.1} MB",
+                            "Downloading · {:.1} of {:.1} MB · {:.1} MB/s average",
                             downloaded,
-                            total as f64 / 1_000_000.0
+                            total as f64 / 1_000_000.0,
+                            speed
                         ),
-                        None => format!("Downloading · {downloaded:.1} MB"),
+                        None => {
+                            format!("Downloading · {downloaded:.1} MB · {speed:.1} MB/s average")
+                        }
                     };
                     row.set_subtitle(&status);
                     if let Some(total) = total.filter(|total| *total > 0) {
