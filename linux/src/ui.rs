@@ -61,7 +61,7 @@ impl Library {
             .selection_mode(gtk::SelectionMode::Multiple)
             .activate_on_single_click(false)
             .show_separators(true)
-            .css_classes(["view"])
+            .css_classes(["view", "shelter-downloads"])
             .build();
         accessible_label(&list, "Descargas");
         let add = icon_button("list-add-symbolic", "Agregar descarga");
@@ -695,7 +695,7 @@ pub fn reveal_file(path: std::path::PathBuf, parent: Option<gtk::Window>) {
     });
 }
 
-const TABLE_WIDTHS: [i32; 5] = [109, 145, 112, 92, 83];
+const TABLE_WIDTHS: [i32; 5] = [120, 145, 112, 92, 83];
 const ROW_ACTIONS_WIDTH: i32 = 108;
 const COLUMN_GAP: i32 = 10;
 
@@ -721,7 +721,7 @@ fn table_heading() -> gtk::Box {
         .selectable(false)
         .focusable(false)
         .build();
-    row.add_css_class("heading");
+    row.add_css_class("caption-heading");
     let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
     for (label, width) in ["Estado", "Transferencia", "Origen", "Velocidad", "Creado"]
         .into_iter()
@@ -739,7 +739,7 @@ fn table_heading() -> gtk::Box {
 
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["view"])
+        .css_classes(["shelter-table-heading"])
         .build();
     list.append(&row);
     let heading = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -771,9 +771,13 @@ impl RowColumns {
 
         let state_cell = column(status_width);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        status.add_css_class("shelter-status");
+        status.add_css_class("caption");
+        status.set_halign(gtk::Align::Start);
         let state_icon = gtk::Image::from_icon_name("shelter-waiting-symbolic");
+        state_icon.set_pixel_size(14);
         let state = cell_label();
-        state.set_hexpand(true);
+        state.set_max_width_chars(-1);
         status.append(&state_icon);
         status.append(&state);
         state_cell.append(&status);
@@ -781,7 +785,7 @@ impl RowColumns {
 
         let transfer = column(transfer_width);
         let progress = gtk::ProgressBar::builder().hexpand(true).build();
-        accessible_label(&progress, "Download progress");
+        accessible_label(&progress, "Progreso de la descarga");
         let amount = cell_label();
         amount.add_css_class("dim-label");
         amount.add_css_class("caption");
@@ -814,12 +818,12 @@ impl RowColumns {
         created.add_css_class("numeric");
         created_cell.append(&created);
         values.append(&created_cell);
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        actions.set_width_request(ROW_ACTIONS_WIDTH);
-        actions.set_valign(gtk::Align::Center);
+        let actions_cell = column(ROW_ACTIONS_WIDTH);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         actions.set_halign(gtk::Align::End);
+        actions_cell.append(&actions);
         suffix.append(&values);
-        suffix.append(&actions);
+        suffix.append(&actions_cell);
         row.add_suffix(&suffix);
         Self {
             actions,
@@ -843,7 +847,7 @@ impl RowColumns {
         self.source.set_tooltip_text(host);
         let kind = match url.as_ref() {
             Some(url) if crate::mediafire::share(url).is_some() => "MediaFire",
-            Some(_) => "Direct download",
+            Some(_) => "Descarga directa",
             None => "",
         };
         self.source_kind.set_text(kind);
@@ -863,6 +867,7 @@ impl RowColumns {
 
     pub fn set_state(&self, state: &str, icon: &str, tone: &str) {
         self.state.set_text(state);
+        self.state.set_tooltip_text(Some(state));
         self.state_icon.set_icon_name(Some(icon));
         for class in ["success", "warning", "error", "accent", "dim-label"] {
             if tone == class {
