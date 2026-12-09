@@ -21,15 +21,18 @@ el funcionamiento con el servicio público de MediaFire.
 
 ## 2. Cola, historial y operaciones
 
-- Ampliar los registros recuperables del motor directo a una cola unificada con todos los tipos de descarga y sus estados.
-- Limitar descargas simultáneas y mantener las restantes en espera.
-- Elegir si las descargas nuevas empiezan inmediatamente o pausadas.
-- Pausar, reanudar, cancelar y reintentar varias descargas; pausar y reanudar todas.
-- Seleccionar varias filas y aplicar operaciones por lote.
-- Gestionar y presentar por separado los estados activos, pausados, fallidos, cancelados y completados.
-- Quitar registros conservando archivos o eliminar también los datos mediante una acción explícita.
-- Limpiar completadas y fallidas por separado y ofrecer limpieza automática de completadas conservando los archivos.
-- Guardar información suficiente para reintentar desde el historial.
+Implementado para las descargas directas. Los motores de medios y torrents
+siguen en sus propios puntos. Las pruebas automatizadas pasaron en macOS.
+
+- [x] Guardar en la cola el origen, destino, estado y progreso recuperable.
+- [x] Limitar descargas simultáneas y mantener en espera las restantes.
+- [x] Configurar el inicio automático o agregar descargas pausadas.
+- [x] Pausar, reanudar, cancelar o reintentar una selección. Pausar o reanudar toda la cola.
+- [x] Seleccionar varias filas y aplicar operaciones en lote.
+- [x] Filtrar por estados activos, en espera, pausados, fallidos, cancelados y completados.
+- [x] Quitar registros conservando sus archivos o enviar los datos conocidos a la papelera con confirmación.
+- [x] Limpiar completadas y fallidas por separado. Configurar la limpieza automática de nuevas completadas conservando los archivos.
+- [x] Conservar la información necesaria para volver a descargar desde las nuevas entradas del historial.
 
 ## 3. Interfaz de usuario
 
