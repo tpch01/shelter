@@ -243,7 +243,7 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
                 Update::Cancelled => {
                     cancel.set_visible(false);
                     pause.set_visible(false);
-                    row.set_subtitle("Cancelled · partial file retained");
+                    row.set_subtitle("Cancelled · a partial file may have been retained");
                     return glib::ControlFlow::Break;
                 }
             }
@@ -267,6 +267,9 @@ fn download(
     let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
     let total = response.content_length();
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Download cancelled".into());
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -290,6 +293,13 @@ fn download(
         file.write_all(&buffer[..count])?;
         bytes += count as u64;
         let _ = sender.send(Update::Progress(bytes, total));
+    }
+    if let Some(expected) = total {
+        if bytes != expected {
+            return Err(
+                format!("Incomplete download: received {bytes} of {expected} bytes").into(),
+            );
+        }
     }
     Ok(path.display().to_string())
 }
