@@ -49,6 +49,7 @@ pub struct Library {
     pub traffic: gtk::MenuButton,
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
+    pub table_metadata: gtk::Box,
     pub add: gtk::Button,
 }
 
@@ -92,18 +93,24 @@ impl Library {
         let downloads = gtk::Box::new(gtk::Orientation::Vertical, 0);
         downloads.set_width_request(855);
         downloads.set_vexpand(true);
-        downloads.append(&table_heading());
+        let (heading, table_metadata) = table_heading();
+        downloads.append(&heading);
         downloads.append(&scroll);
         let table_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .child(&downloads)
             .build();
+        let (empty_heading, empty_metadata) = table_heading();
+        table_metadata
+            .bind_property("visible", &empty_metadata, "visible")
+            .sync_create()
+            .build();
         let empty_scroll_header = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
-            .child(&table_heading())
+            .child(&empty_heading)
             .build();
         let empty_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         empty.set_vexpand(true);
@@ -113,6 +120,17 @@ impl Library {
         stack.add_named(&empty_panel, Some("empty"));
         stack.add_named(&table_scroll, Some("downloads"));
         stack.set_visible_child_name("empty");
+        let table = adw::BreakpointBin::new();
+        table.set_size_request(230, 160);
+        table.set_child(Some(&stack));
+        let compact_table = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            854.0,
+            adw::LengthUnit::Px,
+        ));
+        compact_table.add_setter(&table_metadata, "visible", Some(&false.to_value()));
+        compact_table.add_setter(&downloads, "width-request", Some(&450_i32.to_value()));
+        table.add_breakpoint(compact_table);
 
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
@@ -170,19 +188,20 @@ impl Library {
         toolbar.set_hexpand(true);
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&narrow_controls);
+        toolbar.set_content(Some(&table));
         let details = Rc::new(DetailsPane::new());
         let details_split = adw::OverlaySplitView::builder()
-            .content(&stack)
+            .content(&toolbar)
             .sidebar(&details.widget)
             .sidebar_position(gtk::PackType::End)
-            .min_sidebar_width(280.0)
-            .max_sidebar_width(340.0)
-            .sidebar_width_fraction(0.29)
+            .sidebar_width_unit(adw::LengthUnit::Px)
+            .min_sidebar_width(258.0)
+            .max_sidebar_width(330.0)
+            .sidebar_width_fraction(0.33)
             .pin_sidebar(true)
             .show_sidebar(false)
             .enable_show_gesture(false)
             .build();
-        toolbar.set_content(Some(&details_split));
 
         let sidebar_header = adw::HeaderBar::builder()
             .title_widget(&adw::WindowTitle::new("Shelter", ""))
@@ -239,7 +258,7 @@ impl Library {
 
         let layout = adw::OverlaySplitView::builder()
             .sidebar(&sidebar)
-            .content(&toolbar)
+            .content(&details_split)
             .min_sidebar_width(200.0)
             .max_sidebar_width(224.0)
             .sidebar_width_fraction(0.2)
@@ -258,10 +277,15 @@ impl Library {
             .build();
         let compact_details = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
-            1030.0,
-            adw::LengthUnit::Sp,
+            940.0,
+            adw::LengthUnit::Px,
         ));
         compact_details.add_setter(&details_split, "collapsed", Some(&true.to_value()));
+        compact_details.add_setter(
+            &details_split,
+            "max-sidebar-width",
+            Some(&1200.0.to_value()),
+        );
         window.add_breakpoint(compact_details);
         let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
@@ -269,6 +293,11 @@ impl Library {
             adw::LengthUnit::Sp,
         ));
         narrow.add_setter(&details_split, "collapsed", Some(&true.to_value()));
+        narrow.add_setter(
+            &details_split,
+            "max-sidebar-width",
+            Some(&1200.0.to_value()),
+        );
         narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
         narrow.connect_apply(glib::clone!(
             #[weak]
@@ -367,6 +396,7 @@ impl Library {
             traffic,
             stack,
             list,
+            table_metadata,
             add,
         }
     }
@@ -427,6 +457,7 @@ pub struct DetailsPane {
     pub more: gtk::Button,
     pub copy_source: gtk::Button,
     pub edit_tags: gtk::Button,
+    scroll: gtk::ScrolledWindow,
     toasts: adw::ToastOverlay,
     primary_content: adw::ButtonContent,
     name: gtk::Label,
@@ -459,20 +490,23 @@ impl DetailsPane {
         let header = adw::HeaderBar::builder()
             .title_widget(&adw::WindowTitle::new("Detalles", ""))
             .show_start_title_buttons(false)
-            .show_end_title_buttons(false)
             .css_classes(["flat"])
             .build();
-        let close = icon_button("window-close-symbolic", "Cerrar detalles");
+        let close = icon_button("go-previous-symbolic", "Volver a las descargas");
         close.add_css_class("flat");
-        header.pack_end(&close);
+        header.pack_start(&close);
         widget.append(&header);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
         body.set_margin_start(16);
         body.set_margin_end(16);
-        body.set_margin_top(6);
+        body.set_margin_top(12);
         body.set_margin_bottom(16);
         let identity = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        identity.set_margin_start(16);
+        identity.set_margin_end(16);
+        identity.set_margin_top(6);
+        identity.set_margin_bottom(8);
         let name = detail_label();
         name.add_css_class("title-2");
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -502,7 +536,8 @@ impl DetailsPane {
         identity.append(&origin);
         identity.append(&source_line);
         identity.append(&tag_line);
-        body.append(&identity);
+        widget.append(&identity);
+        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
         let state_block = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
@@ -586,6 +621,7 @@ impl DetailsPane {
             more,
             copy_source,
             edit_tags,
+            scroll,
             toasts,
             primary_content,
             name,
@@ -614,6 +650,11 @@ impl DetailsPane {
 
     pub fn source_copied(&self) {
         self.toasts.add_toast(adw::Toast::new("Enlace copiado"));
+    }
+
+    pub fn reset_scroll(&self) {
+        let adjustment = self.scroll.vadjustment();
+        adjustment.set_value(adjustment.lower());
     }
 
     pub fn update(&self, detail: &Detail, primary: Option<(&str, &str)>) {
@@ -948,6 +989,7 @@ pub fn reveal_file(path: std::path::PathBuf, parent: Option<gtk::Window>) {
 
 const TABLE_WIDTHS: [i32; 5] = [120, 145, 112, 92, 83];
 const ROW_ACTIONS_WIDTH: i32 = 108;
+const COMPACT_ACTIONS_WIDTH: i32 = 36;
 const COLUMN_GAP: i32 = 10;
 
 fn enable_alternating_rows(list: &gtk::ListBox) {
@@ -997,7 +1039,7 @@ fn cell_label() -> gtk::Label {
         .build()
 }
 
-fn table_heading() -> gtk::Box {
+fn table_heading() -> (gtk::Box, gtk::Box) {
     let row = adw::ActionRow::builder()
         .title("Nombre")
         .activatable(false)
@@ -1007,17 +1049,26 @@ fn table_heading() -> gtk::Box {
     row.add_css_class("caption-heading");
     row.add_css_class("dim-label");
     let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
-    for (label, width) in ["Estado", "Transferencia", "Origen", "Velocidad", "Creado"]
+    let metadata = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
+    for (index, (label, width)) in ["Estado", "Transferencia", "Origen", "Velocidad", "Creado"]
         .into_iter()
         .zip(TABLE_WIDTHS)
+        .enumerate()
     {
         let cell = column(width);
         let title = cell_label();
         title.set_text(label);
         cell.append(&title);
-        suffix.append(&cell);
+        if index < 2 {
+            suffix.append(&cell);
+        } else {
+            metadata.append(&cell);
+        }
     }
-    suffix.append(&column(ROW_ACTIONS_WIDTH));
+    suffix.append(&metadata);
+    let actions = column(ROW_ACTIONS_WIDTH);
+    bind_actions_width(&metadata, &actions);
+    suffix.append(&actions);
     row.add_suffix(&suffix);
 
     let list = gtk::ListBox::builder()
@@ -1028,7 +1079,21 @@ fn table_heading() -> gtk::Box {
     let heading = gtk::Box::new(gtk::Orientation::Vertical, 0);
     heading.append(&list);
     heading.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    heading
+    (heading, metadata)
+}
+
+fn bind_actions_width(metadata: &gtk::Box, actions: &gtk::Box) {
+    metadata
+        .bind_property("visible", actions, "width-request")
+        .transform_to(|_, wide: bool| {
+            Some(if wide {
+                ROW_ACTIONS_WIDTH
+            } else {
+                COMPACT_ACTIONS_WIDTH
+            })
+        })
+        .sync_create()
+        .build();
 }
 
 #[derive(Clone)]
@@ -1047,10 +1112,11 @@ pub struct RowColumns {
 }
 
 impl RowColumns {
-    pub fn new(row: &adw::ActionRow) -> Self {
+    pub fn new(row: &adw::ActionRow, table_metadata: &gtk::Box, menu: &gtk::Button) -> Self {
         let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
         let values = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
         let [status_width, transfer_width, source_width, speed_width, date_width] = TABLE_WIDTHS;
+        let metadata = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
 
         let state_cell = column(status_width);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
@@ -1084,7 +1150,7 @@ impl RowColumns {
         source_kind.add_css_class("caption");
         source_cell.append(&source);
         source_cell.append(&source_kind);
-        values.append(&source_cell);
+        metadata.append(&source_cell);
 
         let speed_cell = column(speed_width);
         let speed = cell_label();
@@ -1094,17 +1160,31 @@ impl RowColumns {
         eta.add_css_class("caption");
         speed_cell.append(&speed);
         speed_cell.append(&eta);
-        values.append(&speed_cell);
+        metadata.append(&speed_cell);
 
         let created_cell = column(date_width);
         let created = cell_label();
         created.add_css_class("numeric");
         created_cell.append(&created);
-        values.append(&created_cell);
-        let actions_cell = column(ROW_ACTIONS_WIDTH);
+        metadata.append(&created_cell);
+        values.append(&metadata);
+
+        let actions_cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        actions_cell.set_valign(gtk::Align::Center);
+        actions_cell.set_halign(gtk::Align::End);
+        actions_cell.set_hexpand(false);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        actions.set_hexpand(true);
         actions.set_halign(gtk::Align::End);
         actions_cell.append(&actions);
+        actions_cell.append(menu);
+        bind_actions_width(table_metadata, &actions_cell);
+        for widget in [&metadata, &actions] {
+            table_metadata
+                .bind_property("visible", widget, "visible")
+                .sync_create()
+                .build();
+        }
         suffix.append(&values);
         suffix.append(&actions_cell);
         row.add_suffix(&suffix);

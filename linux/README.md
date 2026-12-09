@@ -31,9 +31,9 @@ by Shelter. Direct file downloads do not send file payloads, so upload is zero.
 Balanced caps aggregate downloads at 25 MiB/s and Quiet at 5 MiB/s. Unlimited
 removes the cap, and Custom accepts a limit in KiB/s.
 
-The table below the header shows the name, status, transfer progress, source,
-speed, and creation date. It scrolls horizontally when the window is narrow.
-Dates are shown when they were recorded.
+The table shows the name, status, transfer progress, source, speed, and creation
+date when space permits. The compact table keeps the name, status, progress, and
+row menu. The other fields are available in the download details.
 
 The sidebar stays visible at every window size. Use the magnifying glass in
 its header to show or hide the search field, or press Esc to close it. The
@@ -41,8 +41,8 @@ other header button opens the menu with download actions and preferences.
 Use the sidebar to switch between download states.
 Select a download to open its details on the right. Copy the original link
 or edit tags from the panel. Activity shows the creation, first recorded start,
-and completion times when available. The details appear over the table in
-narrow windows. Select several downloads and use **Detalles de la selección**
+and completion times when available. In narrow windows, details temporarily use
+the whole download area. Select several downloads and use **Detalles de la selección**
 in the menu to inspect them as a group. Right-click a row or press
 **Shift+F10** for its actions. In the download actions menu, **Edit Selected
 Tags** adds or removes tags in a batch. **Gestionar etiquetas** renames or removes
