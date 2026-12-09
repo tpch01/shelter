@@ -25,13 +25,6 @@ fn main() -> glib::ExitCode {
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::IconTheme::for_display(&display)
                 .add_resource_path("/io/github/tpch01/Shelter/icons");
-            let css = gtk::CssProvider::new();
-            css.load_from_data(include_str!("../data/shelter.css"));
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &css,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
         }
         gtk::Window::set_default_icon_name(APP_ID);
     });

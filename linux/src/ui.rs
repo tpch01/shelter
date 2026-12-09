@@ -60,9 +60,10 @@ impl Library {
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Multiple)
             .activate_on_single_click(false)
-            .css_classes(["shelter-table"])
+            .show_separators(true)
+            .css_classes(["view"])
             .build();
-        accessible_label(&list, "Downloads");
+        accessible_label(&list, "Descargas");
         let add = icon_button("list-add-symbolic", "Agregar descarga");
         let empty_add = gtk::Button::with_label("Agregar descarga");
         empty_add.add_css_class("suggested-action");
@@ -85,41 +86,26 @@ impl Library {
             .css_classes(["compact"])
             .build();
         list.set_placeholder(Some(&placeholder));
-        let clamp = adw::Clamp::builder()
-            .maximum_size(1440)
-            .margin_bottom(12)
-            .child(&list)
-            .build();
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .child(&clamp)
+            .child(&list)
             .vexpand(true)
-            .build();
-        let table_header = table_heading();
-        let toolbar_heading = adw::Clamp::builder()
-            .maximum_size(1440)
-            .child(&table_header)
             .build();
         let downloads = gtk::Box::new(gtk::Orientation::Vertical, 0);
         downloads.set_width_request(855);
         downloads.set_vexpand(true);
-        downloads.append(&toolbar_heading);
+        downloads.append(&table_heading());
         downloads.append(&scroll);
         let table_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .child(&downloads)
             .build();
-        let empty_header = table_heading();
-        let empty_heading = adw::Clamp::builder()
-            .maximum_size(1440)
-            .child(&empty_header)
-            .build();
         let empty_scroll_header = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
-            .child(&empty_heading)
+            .child(&table_heading())
             .build();
         let empty_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         empty.set_vexpand(true);
@@ -149,31 +135,31 @@ impl Library {
         let rates = gtk::Label::builder()
             .label("↓ 0 KB/s     ↑ 0 KB/s")
             .width_chars(19)
-            .css_classes(["numeric", "shelter-control-group"])
+            .css_classes(["numeric", "dim-label"])
             .build();
         rates.set_tooltip_text(Some("Velocidad de descarga de archivos. La subida permanece en cero mientras Shelter solo descargue archivos."));
         accessible_label(&rates, "Descarga: 0 KB/s. Subida: 0 KB/s.");
 
         let row_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row_actions.add_css_class("shelter-control-group");
+        row_actions.add_css_class("linked");
+        row_actions.set_valign(gtk::Align::Center);
         let play = icon_button("media-playback-start-symbolic", "Reanudar descargas");
         let clear = icon_button("shelter-completed-symbolic", "Quitar entradas completadas");
         for control in [&add, &play, &clear] {
-            control.add_css_class("flat");
             row_actions.append(control);
         }
 
         let traffic = gtk::MenuButton::builder()
             .label("Sin límite")
             .tooltip_text("Modo de tráfico")
-            .css_classes(["shelter-traffic"])
+            .valign(gtk::Align::Center)
             .build();
         accessible_label(&traffic, "Modo de tráfico");
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Buscar descargas")
             .width_chars(17)
             .hexpand(true)
-            .css_classes(["shelter-header-search"])
+            .valign(gtk::Align::Center)
             .build();
         accessible_label(&search, "Buscar descargas");
 
@@ -242,6 +228,7 @@ impl Library {
         sidebar_tools.set_margin_bottom(12);
         nav_content.append(&sidebar_tools);
         let sidebar = gtk::ScrolledWindow::builder()
+            .css_classes(["sidebar"])
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&nav_content)
             .build();
@@ -727,14 +714,14 @@ fn cell_label() -> gtk::Label {
         .build()
 }
 
-fn table_heading() -> adw::ActionRow {
+fn table_heading() -> gtk::Box {
     let row = adw::ActionRow::builder()
         .title("Nombre")
         .activatable(false)
         .selectable(false)
+        .focusable(false)
         .build();
     row.add_css_class("heading");
-    row.add_css_class("shelter-table-heading");
     let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
     for (label, width) in ["Estado", "Transferencia", "Origen", "Velocidad", "Creado"]
         .into_iter()
@@ -749,7 +736,16 @@ fn table_heading() -> adw::ActionRow {
     }
     suffix.append(&column(ROW_ACTIONS_WIDTH));
     row.add_suffix(&suffix);
-    row
+
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["view"])
+        .build();
+    list.append(&row);
+    let heading = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    heading.append(&list);
+    heading.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    heading
 }
 
 #[derive(Clone)]
@@ -775,7 +771,6 @@ impl RowColumns {
 
         let state_cell = column(status_width);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        status.add_css_class("shelter-state");
         let state_icon = gtk::Image::from_icon_name("shelter-waiting-symbolic");
         let state = cell_label();
         state.set_hexpand(true);
