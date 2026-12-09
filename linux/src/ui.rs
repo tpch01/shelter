@@ -132,8 +132,16 @@ impl Library {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["title", "heading"])
             .build();
+        let logo = gtk::Image::builder()
+            .icon_name(crate::APP_ID)
+            .pixel_size(32)
+            .build();
+        accessible_label(&logo, "Shelter");
+        let title_group = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        title_group.append(&logo);
+        title_group.append(&title);
         header.pack_start(&toggle_sidebar);
-        header.pack_start(&title);
+        header.pack_start(&title_group);
 
         let rates = gtk::Label::builder()
             .label("↓ 0 KB/s     ↑ 0 KB/s")
