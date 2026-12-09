@@ -315,19 +315,25 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         .valign(gtk::Align::Center)
         .build();
     let pause_state = paused.clone();
-    pause.connect_clicked(move |button| {
-        let (lock, wake) = &*pause_state;
-        let mut is_paused = lock.lock().unwrap();
-        *is_paused = !*is_paused;
-        if *is_paused {
-            button.set_icon_name("media-playback-start-symbolic");
-            button.set_tooltip_text(Some("Resume download"));
-        } else {
-            button.set_icon_name("media-playback-pause-symbolic");
-            button.set_tooltip_text(Some("Pause download"));
-            wake.notify_one();
+    pause.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        move |button| {
+            let (lock, wake) = &*pause_state;
+            let mut is_paused = lock.lock().unwrap();
+            *is_paused = !*is_paused;
+            if *is_paused {
+                button.set_icon_name("media-playback-start-symbolic");
+                button.set_tooltip_text(Some("Resume download"));
+                row.set_subtitle("Paused");
+            } else {
+                button.set_icon_name("media-playback-pause-symbolic");
+                button.set_tooltip_text(Some("Pause download"));
+                row.set_subtitle("Resuming…");
+                wake.notify_one();
+            }
         }
-    });
+    ));
     row.add_suffix(&pause);
     let cancel = gtk::Button::builder()
         .icon_name("process-stop-symbolic")
@@ -340,18 +346,28 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = cancelled.clone();
     let cancel_pause = paused.clone();
-    cancel.connect_clicked(move |button| {
-        let _guard = cancel_pause.0.lock().unwrap();
-        cancel_flag.store(true, Ordering::Relaxed);
-        cancel_pause.1.notify_one();
-        button.set_sensitive(false);
-    });
+    cancel.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        #[weak]
+        pause,
+        move |button| {
+            let _guard = cancel_pause.0.lock().unwrap();
+            cancel_flag.store(true, Ordering::Relaxed);
+            cancel_pause.1.notify_one();
+            button.set_sensitive(false);
+            pause.set_sensitive(false);
+            row.set_subtitle("Cancelling…");
+        }
+    ));
     let (sender, receiver) = mpsc::channel();
     let started = Instant::now();
+    let worker_paused = paused.clone();
+    let worker_cancelled = cancelled.clone();
     std::thread::spawn(move || {
-        let result = download(&url, directory, &sender, &cancelled, &paused)
+        let result = download(&url, directory, &sender, &worker_cancelled, &worker_paused)
             .map_err(|error| error.to_string());
-        let update = if cancelled.load(Ordering::Relaxed) && result.is_err() {
+        let update = if worker_cancelled.load(Ordering::Relaxed) && result.is_err() {
             Update::Cancelled
         } else {
             Update::Finished(result)
@@ -362,6 +378,9 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         while let Ok(update) = receiver.try_recv() {
             match update {
                 Update::Progress(bytes, total) => {
+                    if cancelled.load(Ordering::Relaxed) || *paused.0.lock().unwrap() {
+                        continue;
+                    }
                     let downloaded = bytes as f64 / 1_000_000.0;
                     let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     let speed = downloaded / elapsed;
