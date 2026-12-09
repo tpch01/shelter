@@ -266,6 +266,9 @@ fn download(
         .ok_or("The URL must end in a filename")?;
     let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("Unexpected partial response for a new download".into());
+    }
     let total = response.content_length();
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
@@ -367,6 +370,26 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_unrequested_partial_response() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nConnection: close\r\n\r\nworld",
+            None,
+        );
+        assert!(result.is_err());
+        assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn rejects_http_errors() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        );
+        assert!(result.is_err());
+        assert!(contents.is_empty());
     }
 
     #[test]
