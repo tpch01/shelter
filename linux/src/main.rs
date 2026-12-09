@@ -3,7 +3,6 @@ mod direct;
 mod history;
 mod mediafire;
 use gtk::glib;
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{
@@ -49,6 +48,7 @@ fn build_ui(app: &adw::Application) {
             }
             for entry in entries {
                 let row = adw::ActionRow::builder()
+                    .use_markup(false)
                     .title(&entry.name)
                     .subtitle(&entry.status)
                     .build();
@@ -177,6 +177,7 @@ fn build_ui(app: &adw::Application) {
                 match job {
                     Ok(job) => {
                         let row = adw::ActionRow::builder()
+                            .use_markup(false)
                             .title(job.name())
                             .subtitle("Interrupted · ready to resume")
                             .build();
@@ -374,7 +375,7 @@ fn build_ui(app: &adw::Application) {
 enum Update {
     Name(String),
     Progress(u64, Option<u64>),
-    Finished(direct::Job, Result<PathBuf, AttemptError>),
+    Finished(Box<direct::Job>, Result<PathBuf, AttemptError>),
 }
 
 struct AttemptError {
@@ -523,6 +524,7 @@ fn queue_download(
         Ok(()) => start_download(job, headers, false, list),
         Err(error) => list.append(
             &adw::ActionRow::builder()
+                .use_markup(false)
                 .title(job.name())
                 .subtitle(format!("Failed: {}", direct::error_message(&error)))
                 .build(),
@@ -538,6 +540,7 @@ fn start_download(
     list: &gtk::ListBox,
 ) {
     let row = adw::ActionRow::builder()
+        .use_markup(false)
         .title(job.name())
         .subtitle("Starting…")
         .build();
@@ -621,7 +624,7 @@ fn start_download(
             conflict: error.is::<direct::Conflict>(),
             cancelled: worker_cancelled.load(Ordering::Relaxed),
         });
-        let _ = sender.send(Update::Finished(job, result));
+        let _ = sender.send(Update::Finished(Box::new(job), result));
     });
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(update) = receiver.try_recv() {
@@ -693,7 +696,7 @@ fn start_download(
                                 }
                             ));
                             row.set_widget_name("shelter-retry");
-                            add_retry_button(&row, &list, job, error.conflict);
+                            add_retry_button(&row, &list, *job, error.conflict);
                         }
                     }
                     list.invalidate_filter();
@@ -1038,6 +1041,7 @@ fn parse_request_headers(input: &str) -> Result<reqwest::header::HeaderMap, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
 
@@ -1302,6 +1306,95 @@ mod tests {
         assert_eq!(bytes.len(), SIZE * 2);
         assert!(bytes[..SIZE].iter().all(|byte| *byte == b'a'));
         assert!(bytes[SIZE..].iter().all(|byte| *byte == b'b'));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pause_closes_the_connection_and_resume_requests_only_missing_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (send_byte, paused_by_user) = mpsc::channel();
+        let (closed, connection_closed) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let read_request = |stream: &mut std::net::TcpStream| {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                request
+            };
+            let (mut initial, _) = listener.accept().unwrap();
+            assert!(!read_request(&mut initial).contains("range:"));
+            initial.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"same\"\r\nConnection: close\r\n\r\nhello").unwrap();
+            paused_by_user.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Allow an in-flight read to wake up. The byte must not be committed.
+            let _ = initial.write_all(b"!");
+            match initial.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("The initial connection should close while paused: {other:?}"),
+            }
+            closed.send(()).unwrap();
+            let (mut resumed, _) = listener.accept().unwrap();
+            let request = read_request(&mut resumed);
+            assert!(request.contains("range: bytes=5-9"), "{request}");
+            assert!(request.contains("if-range: \"same\""), "{request}");
+            resumed.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"same\"\r\nConnection: close\r\n\r\nworld").unwrap();
+        });
+        let directory = fixture_directory();
+        let target = directory.clone();
+        let (sender, events) = mpsc::channel();
+        let paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_paused = paused.clone();
+        let (finish, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+            let result = download(
+                &url,
+                target,
+                &Default::default(),
+                &sender,
+                &AtomicBool::new(false),
+                &worker_paused,
+            );
+            finish
+                .send(result.map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        loop {
+            if let Update::Progress(bytes, total) =
+                events.recv_timeout(Duration::from_secs(3)).unwrap()
+            {
+                assert_eq!((bytes, total), (5, Some(10)));
+                *paused.0.lock().unwrap() = true;
+                send_byte.send(()).unwrap();
+                break;
+            }
+        }
+        connection_closed
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        {
+            let mut paused_state = paused.0.lock().unwrap();
+            *paused_state = false;
+            paused.1.notify_one();
+        }
+        let path = finished
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"helloworld");
+        worker.join().unwrap();
+        server.join().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 

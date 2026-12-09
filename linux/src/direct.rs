@@ -215,6 +215,16 @@ impl Controls<'_> {
         Ok(())
     }
 
+    fn check_stream(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err("Download cancelled".into());
+        }
+        if *self.paused.0.lock().unwrap() {
+            return Err(StreamPaused.into());
+        }
+        Ok(())
+    }
+
     fn progress(&self, bytes: u64, total: Option<u64>) {
         let _ = self.updates.send(Update::Progress(bytes, total));
     }
@@ -229,15 +239,36 @@ pub fn download(
 ) -> Result<PathBuf> {
     let _lock = job.lock(store)?;
     *job = Job::load(&job.record(store))?;
-    for attempt in 0..3 {
+    let mut retries = 0;
+    loop {
         let result = download_attempt(job, store, headers, keep_both, controls);
-        if attempt == 2 || !matches!(&result, Err(error) if error.is::<NetworkInterrupted>()) {
-            return result;
+        match &result {
+            Err(error) if error.is::<StreamPaused>() => controls.wait()?,
+            Err(error)
+                if retries < 2
+                    && (error.is::<NetworkInterrupted>()
+                        || error
+                            .downcast_ref::<crate::HttpStatus>()
+                            .is_some_and(|status| {
+                                job.transfer.is_some()
+                                    && matches!(
+                                        crate::mediafire::share(&Url::parse(&job.source).unwrap()),
+                                        Some(crate::mediafire::Share::File)
+                                    )
+                                    && expired_share(status.0)
+                            })) =>
+            {
+                retries += 1;
+                controls.wait()?;
+                std::thread::sleep(std::time::Duration::from_millis(250 * retries));
+            }
+            _ => return result,
         }
-        controls.wait()?;
-        std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
     }
-    unreachable!("the final attempt returns its result")
+}
+
+fn expired_share(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 404 | 410)
 }
 
 fn download_attempt(
@@ -376,18 +407,18 @@ fn download_attempt(
         )
     } else {
         stream(
-            job, store, &transfer, headers, controls, response, &mut file, &mut bytes,
+            job, store, headers, controls, response, &mut file, &mut bytes,
         )
     };
     // Record only bytes from completed writes. Uncheckpointed bytes are discarded on recovery.
     job.checkpoint(store, &file, bytes)?;
     result?;
-    controls.wait()?;
     job.publication = Some(Publication {
         name: transfer.name,
         length: bytes,
     });
     job.save(store)?;
+    controls.wait()?;
     publish(job, store, keep_both)
 }
 
@@ -493,9 +524,7 @@ fn parallel_stream(
                 )?
                 .ok_or("Server did not provide a safe matching range after a segment failed")?
             };
-            return stream(
-                job, store, transfer, headers, controls, response, file, bytes,
-            );
+            return stream(job, store, headers, controls, response, file, bytes);
         };
         controls.wait()?;
         file.write_all(&first)?;
@@ -518,21 +547,57 @@ impl std::fmt::Display for NetworkInterrupted {
 
 impl Error for NetworkInterrupted {}
 
+#[derive(Debug)]
+struct StreamPaused;
+
+impl std::fmt::Display for StreamPaused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Download paused")
+    }
+}
+
+impl Error for StreamPaused {}
+
+fn interrupted(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    let mut source = error.get_ref().map(|error| error as &dyn Error);
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+            || cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 fn stream(
     job: &mut Job,
     store: &Path,
-    transfer: &Transfer,
     headers: &HeaderMap,
     controls: &Controls<'_>,
     mut response: Response,
     file: &mut File,
     bytes: &mut u64,
 ) -> Result<()> {
+    let transfer = job.transfer.clone().unwrap();
+    let mut last_update = None;
     let mut buffer = [0; 64 * 1024];
     let mut recovery_attempts = 0;
     loop {
-        controls.wait()?;
+        controls.check_stream()?;
         let read = response.read(&mut buffer);
+        controls.check_stream()?;
         match read {
             Ok(0) if transfer.total.is_none_or(|expected| *bytes == expected) => return Ok(()),
             Ok(count) if count != 0 => {
@@ -547,7 +612,12 @@ fn stream(
                 if *bytes - job.transfer.as_ref().unwrap().committed >= CHECKPOINT {
                     job.checkpoint(store, file, *bytes)?;
                 }
-                controls.progress(*bytes, transfer.total);
+                if last_update.is_none_or(|last: std::time::Instant| {
+                    last.elapsed() >= std::time::Duration::from_millis(100)
+                }) {
+                    controls.progress(*bytes, transfer.total);
+                    last_update = Some(std::time::Instant::now());
+                }
                 continue;
             }
             _ => {}
@@ -569,15 +639,10 @@ fn stream(
             }
         }
         return match read {
-            Err(error)
-                if error.kind() == io::ErrorKind::TimedOut
-                    || error.kind() == io::ErrorKind::ConnectionReset =>
-            {
-                Err(NetworkInterrupted(format!(
-                    "Network interrupted while reading the file ({bytes} bytes saved): {error}"
-                ))
-                .into())
-            }
+            Err(error) if interrupted(&error) => Err(NetworkInterrupted(format!(
+                "Network interrupted while reading the file ({bytes} bytes saved): {error}"
+            ))
+            .into()),
             Err(error) => Err(format!("Incomplete download after {bytes} bytes: {error}").into()),
             Ok(_) => Err(format!(
                 "Incomplete download: received {bytes} of {} bytes",
@@ -606,7 +671,16 @@ fn range_response(
     let mut headers = headers.clone();
     headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
     headers.insert(IF_RANGE, HeaderValue::from_str(etag)?);
-    let response = request_with_retry(url, &headers, cancelled)?;
+    let response = match request_with_retry(url, &headers, cancelled) {
+        Err(error)
+            if error
+                .downcast_ref::<crate::HttpStatus>()
+                .is_some_and(|status| status.0 == reqwest::StatusCode::RANGE_NOT_SATISFIABLE) =>
+        {
+            return Ok(None)
+        }
+        other => other?,
+    };
     let expected_range = format!("bytes {start}-{end}/{total}");
     let valid = response.url() == url
         && response.status() == reqwest::StatusCode::PARTIAL_CONTENT
@@ -621,8 +695,12 @@ fn range_response(
 }
 
 fn check_destination(job: &Job, name: &str, keep_both: bool) -> Result<()> {
-    if !keep_both && job.directory.join(name).symlink_metadata().is_ok() {
-        return Err(Conflict(name.into()).into());
+    if !keep_both {
+        match job.directory.join(name).symlink_metadata() {
+            Ok(_) => return Err(Conflict(name.into()).into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -679,12 +757,32 @@ fn publish(job: &mut Job, store: &Path, keep_both: bool) -> Result<PathBuf> {
 
 fn numbered_name(name: &str, number: u64) -> String {
     let path = Path::new(name);
-    match (
-        path.file_stem().and_then(|part| part.to_str()),
-        path.extension().and_then(|part| part.to_str()),
-    ) {
-        (Some(stem), Some(extension)) => format!("{stem} ({number}).{extension}"),
-        _ => format!("{name} ({number})"),
+    let suffix = format!(" ({number})");
+    let extension = path
+        .extension()
+        .and_then(|part| part.to_str())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .unwrap_or(name);
+    let extension = if extension.len() + suffix.len() + 1 < 240 {
+        extension
+    } else {
+        ""
+    };
+    let max_stem = 240
+        - suffix.len()
+        - if extension.is_empty() {
+            0
+        } else {
+            extension.len() + 1
+        };
+    let stem = &stem[..stem.floor_char_boundary(max_stem.min(stem.len()))];
+    if extension.is_empty() {
+        format!("{stem}{suffix}")
+    } else {
+        format!("{stem}{suffix}.{extension}")
     }
 }
 
