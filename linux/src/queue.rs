@@ -168,7 +168,7 @@ impl Entry {
             ),
             Status::Cancelling => (
                 "shelter-active",
-                "process-stop-symbolic",
+                "shelter-cancelled-symbolic",
                 "Cancelling download",
             ),
             Status::Cancelled => (
@@ -331,7 +331,7 @@ impl Queue {
             .build();
         let primary = gtk::Button::builder().valign(gtk::Align::Center).build();
         ui::accessible_label(&progress, "Download progress");
-        let cancel = ui::icon_button("process-stop-symbolic", "Cancel download");
+        let cancel = ui::icon_button("shelter-cancelled-symbolic", "Cancel download");
         cancel.set_valign(gtk::Align::Center);
         row.add_suffix(&progress);
         row.add_suffix(&primary);

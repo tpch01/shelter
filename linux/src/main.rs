@@ -46,7 +46,7 @@ fn build_ui(app: &adw::Application) {
     queue.restore();
     queue.attach_tag_filter(&library);
     header.pack_end(&queue.actions());
-    let details = ui::icon_button("dialog-information-symbolic", "Download Details");
+    let details = ui::icon_button("shelter-details-symbolic", "Download Details");
     details.set_sensitive(false);
     header.pack_end(&details);
     list.connect_selected_rows_changed(glib::clone!(

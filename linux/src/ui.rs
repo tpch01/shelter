@@ -16,13 +16,13 @@ enum Filter {
 
 impl Filter {
     const PAGES: [(Self, &'static str, &'static str); 7] = [
-        (Self::All, "All Downloads", "folder-download-symbolic"),
-        (Self::Active, "Active", "document-save-symbolic"),
-        (Self::Waiting, "Waiting", "appointment-soon-symbolic"),
-        (Self::Paused, "Paused", "media-playback-pause-symbolic"),
-        (Self::Completed, "Completed", "emblem-ok-symbolic"),
-        (Self::Failed, "Failed", "dialog-error-symbolic"),
-        (Self::Cancelled, "Cancelled", "process-stop-symbolic"),
+        (Self::All, "All Downloads", "shelter-library-symbolic"),
+        (Self::Active, "Active", "shelter-active-symbolic"),
+        (Self::Waiting, "Waiting", "shelter-waiting-symbolic"),
+        (Self::Paused, "Paused", "shelter-paused-symbolic"),
+        (Self::Completed, "Completed", "shelter-completed-symbolic"),
+        (Self::Failed, "Failed", "shelter-failed-symbolic"),
+        (Self::Cancelled, "Cancelled", "shelter-cancelled-symbolic"),
     ];
 
     fn accepts(self, status: &str) -> bool {
@@ -70,8 +70,9 @@ impl Library {
             move |_| add.emit_clicked()
         ));
         let empty = adw::StatusPage::builder()
-            .icon_name("folder-download-symbolic")
+            .icon_name("shelter-active-symbolic")
             .title("No Downloads")
+            .css_classes(["compact"])
             .child(&empty_add)
             .build();
         let placeholder = adw::StatusPage::builder()
@@ -139,9 +140,15 @@ impl Library {
             .build();
         accessible_label(&navigation, "Download views");
         for (_, name, icon) in Filter::PAGES {
-            let row = adw::ActionRow::builder().title(name).build();
-            row.add_prefix(&gtk::Image::from_icon_name(icon));
-            navigation.append(&row);
+            let item = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            item.set_margin_top(8);
+            item.set_margin_bottom(8);
+            item.set_margin_start(10);
+            item.set_margin_end(10);
+            item.append(&gtk::Image::from_icon_name(icon));
+            let label = gtk::Label::builder().label(name).xalign(0.0).build();
+            item.append(&label);
+            navigation.append(&item);
         }
         navigation.select_row(navigation.row_at_index(0).as_ref());
         let tags = gtk::DropDown::from_strings(&["All Tags"]);

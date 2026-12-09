@@ -2,5 +2,13 @@
 <gresources>
   <gresource prefix="/io/github/tpch01/Shelter/icons">
     <file alias="256x256/apps/io.github.tpch01.Shelter.png">icons/io.github.tpch01.Shelter.png</file>
+    <file alias="scalable/actions/shelter-library-symbolic.svg">icons/symbolic/shelter-library-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-active-symbolic.svg">icons/symbolic/shelter-active-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-waiting-symbolic.svg">icons/symbolic/shelter-waiting-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-paused-symbolic.svg">icons/symbolic/shelter-paused-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-completed-symbolic.svg">icons/symbolic/shelter-completed-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-failed-symbolic.svg">icons/symbolic/shelter-failed-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-cancelled-symbolic.svg">icons/symbolic/shelter-cancelled-symbolic.svg</file>
+    <file alias="scalable/actions/shelter-details-symbolic.svg">icons/symbolic/shelter-details-symbolic.svg</file>
   </gresource>
 </gresources>
