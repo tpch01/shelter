@@ -65,10 +65,10 @@ impl Library {
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Multiple)
             .activate_on_single_click(false)
-            .show_separators(true)
             .css_classes(["view", "shelter-downloads"])
             .build();
         accessible_label(&list, "Descargas");
+        enable_alternating_rows(&list);
         let add = icon_button("list-add-symbolic", "Agregar descarga");
         add.add_css_class("suggested-action");
         let empty_add = gtk::Button::with_label("Agregar descarga");
@@ -273,6 +273,7 @@ impl Library {
         sidebar_tools.set_margin_bottom(6);
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.add_css_class("sidebar");
+        sidebar.add_css_class("shelter-navigation");
         sidebar.set_width_request(200);
         sidebar.set_hexpand(false);
         sidebar.append(&sidebar_header);
@@ -1008,6 +1009,38 @@ const TABLE_WIDTHS: [i32; 5] = [120, 145, 112, 92, 83];
 const ROW_ACTIONS_WIDTH: i32 = 108;
 const COLUMN_GAP: i32 = 10;
 
+fn enable_alternating_rows(list: &gtk::ListBox) {
+    let weak_list = list.downgrade();
+    let pending = Rc::new(Cell::new(false));
+    // GTK updates row headers when visible neighbors change. Update the stripes once per batch.
+    list.set_header_func(move |_, _| {
+        if pending.replace(true) {
+            return;
+        }
+        let pending = pending.clone();
+        let list = weak_list.clone();
+        glib::idle_add_local_once(move || {
+            pending.set(false);
+            let Some(list) = list.upgrade() else {
+                return;
+            };
+            let mut shaded = false;
+            let mut child = list.first_child();
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                if widget.is::<gtk::ListBoxRow>() && widget.is_child_visible() {
+                    if shaded {
+                        widget.add_css_class("shelter-striped-row");
+                    } else {
+                        widget.remove_css_class("shelter-striped-row");
+                    }
+                    shaded = !shaded;
+                }
+            }
+        });
+    });
+}
+
 fn column(width: i32) -> gtk::Box {
     let cell = gtk::Box::new(gtk::Orientation::Vertical, 3);
     cell.set_width_request(width);
@@ -1031,6 +1064,7 @@ fn table_heading() -> gtk::Box {
         .focusable(false)
         .build();
     row.add_css_class("caption-heading");
+    row.add_css_class("dim-label");
     let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
     for (label, width) in ["Estado", "Transferencia", "Origen", "Velocidad", "Creado"]
         .into_iter()
@@ -1039,7 +1073,6 @@ fn table_heading() -> gtk::Box {
         let cell = column(width);
         let title = cell_label();
         title.set_text(label);
-        title.add_css_class("dim-label");
         cell.append(&title);
         suffix.append(&cell);
     }
