@@ -32,6 +32,18 @@ pub struct Job {
     transfer: Option<Transfer>,
     publication: Option<Publication>,
     pub failure: Option<Failure>,
+    #[serde(default)]
+    pub queue_state: QueueState,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum QueueState {
+    Waiting,
+    Paused,
+    #[default]
+    Interrupted,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,6 +60,14 @@ impl Failure {
             conflict: error.is::<Conflict>(),
             cancelled,
         }
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(&io::Error::other("Download cancelled"), true)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
     }
 
     pub fn status(&self) -> String {
@@ -102,6 +122,8 @@ impl Job {
             transfer: None,
             publication: None,
             failure: None,
+            queue_state: QueueState::Interrupted,
+            created_at: gtk::glib::real_time().max(0) as u64,
         }
     }
 
@@ -227,6 +249,7 @@ pub struct Controls<'a> {
     pub cancelled: &'a AtomicBool,
     pub paused: &'a (Mutex<bool>, Condvar),
     pub updates: &'a Sender<Update>,
+    pub yield_when_paused: bool,
 }
 
 impl Controls<'_> {
@@ -234,6 +257,9 @@ impl Controls<'_> {
         let (lock, wake) = self.paused;
         let mut paused = lock.lock().unwrap();
         while *paused && !self.cancelled.load(Ordering::Relaxed) {
+            if self.yield_when_paused {
+                return Err(StreamPaused.into());
+            }
             paused = wake.wait(paused).unwrap();
         }
         if self.cancelled.load(Ordering::Relaxed) {
@@ -271,12 +297,17 @@ pub fn download(
     }
     let result = run_attempts(job, store, headers, keep_both, controls);
     if let Err(error) = &result {
-        job.failure = Some(Failure::new(
-            error.as_ref(),
-            controls.cancelled.load(Ordering::Relaxed),
-        ));
-        // The preceding checkpoint remains valid if status metadata cannot be saved.
-        let _ = job.save(store);
+        if paused_error(error.as_ref()) {
+            job.queue_state = QueueState::Paused;
+            job.save(store)?;
+        } else {
+            job.failure = Some(Failure::new(
+                error.as_ref(),
+                controls.cancelled.load(Ordering::Relaxed),
+            ));
+            // The preceding checkpoint remains valid if status metadata cannot be saved.
+            let _ = job.save(store);
+        }
     }
     result
 }
@@ -327,7 +358,9 @@ fn download_attempt(
     keep_both: bool,
     controls: &Controls<'_>,
 ) -> Result<PathBuf> {
-    if controls.cancelled.load(Ordering::Relaxed) {
+    if controls.yield_when_paused {
+        controls.check_stream()?;
+    } else if controls.cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
     }
     if job.publication.is_some() {
@@ -606,6 +639,10 @@ impl std::fmt::Display for StreamPaused {
 }
 
 impl Error for StreamPaused {}
+
+pub fn paused_error(error: &(dyn Error + 'static)) -> bool {
+    error.is::<StreamPaused>()
+}
 
 fn interrupted(error: &io::Error) -> bool {
     if matches!(

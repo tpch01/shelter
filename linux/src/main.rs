@@ -2,14 +2,15 @@ use adw::prelude::*;
 mod direct;
 mod history;
 mod mediafire;
+mod queue;
 use gtk::glib;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex,
+    Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const APP_ID: &str = "co.hapy.Harbor.Linux";
 
@@ -88,7 +89,10 @@ fn build_ui(app: &adw::Application) {
         "All downloads",
         "Active",
         "Completed",
-        "Failed or cancelled",
+        "Waiting",
+        "Paused",
+        "Failed",
+        "Cancelled",
     ]);
     filters.set_tooltip_text(Some("Filter downloads by status"));
     filters.set_margin_start(12);
@@ -98,20 +102,31 @@ fn build_ui(app: &adw::Application) {
     list.set_filter_func(move |row| {
         let query = search_filter.text().to_lowercase();
         row.downcast_ref::<adw::ActionRow>().is_some_and(|item| {
-            let status = item
-                .subtitle()
-                .map(|text| text.to_string())
-                .unwrap_or_default();
+            let state = item.widget_name();
             let matches_status = match selected_filter.selected() {
-                1 => {
-                    matches!(
-                        item.widget_name().as_str(),
-                        "shelter-active" | "shelter-retry"
-                    ) && !status.starts_with("Failed:")
-                        && !status.starts_with("Cancelled")
+                1 => state == "shelter-active",
+                2 => {
+                    state == "shelter-history"
+                        && item.subtitle().is_some_and(|status| {
+                            status.starts_with("Saved to ") || status == "Completed"
+                        })
                 }
-                2 => status.starts_with("Saved to "),
-                3 => status.starts_with("Failed:") || status.starts_with("Cancelled"),
+                3 => state == "shelter-waiting",
+                4 => state == "shelter-paused",
+                5 => {
+                    state == "shelter-failed"
+                        || (state == "shelter-history"
+                            && item
+                                .subtitle()
+                                .is_some_and(|status| status.starts_with("Failed:")))
+                }
+                6 => {
+                    state == "shelter-cancelled"
+                        || (state == "shelter-history"
+                            && item
+                                .subtitle()
+                                .is_some_and(|status| status.starts_with("Cancelled")))
+                }
                 _ => true,
             };
             matches_status && item.title().to_lowercase().contains(&query)
@@ -175,50 +190,15 @@ fn build_ui(app: &adw::Application) {
             }
         }
     ));
-    match direct::Job::load_all(&direct::store_path()) {
-        Ok(jobs) => {
-            for job in jobs {
-                match job {
-                    Ok(job) => {
-                        if completed_ids.contains(job.id()) {
-                            if let Err(error) = job.forget(&direct::store_path()) {
-                                report_error(
-                                    window.upcast_ref(),
-                                    "Could not finish saving download history",
-                                    &error.to_string(),
-                                );
-                            }
-                            continue;
-                        }
-                        let status = job.failure.as_ref().map_or_else(
-                            || "Interrupted · ready to resume".into(),
-                            direct::Failure::status,
-                        );
-                        let conflict = job.failure.as_ref().is_some_and(|failure| failure.conflict);
-                        let row = adw::ActionRow::builder()
-                            .use_markup(false)
-                            .title(job.name())
-                            .subtitle(status)
-                            .build();
-                        row.set_widget_name("shelter-retry");
-                        add_retry_button(&row, &list, job, conflict);
-                        list.append(&row);
-                        stack.set_visible_child_name("downloads");
-                    }
-                    Err(error) => report_error(
-                        window.upcast_ref(),
-                        "Could not read a download recovery record",
-                        &error.to_string(),
-                    ),
-                }
-            }
-        }
-        Err(error) => report_error(
-            window.upcast_ref(),
-            "Could not load interrupted downloads",
-            &error.to_string(),
-        ),
-    }
+    let queue = queue::Queue::new(&list, &stack);
+    queue.restore(&completed_ids);
+    let preferences = gtk::Button::builder()
+        .icon_name("emblem-system-symbolic")
+        .tooltip_text("Download preferences")
+        .build();
+    header.pack_end(&preferences);
+    let settings_queue = queue.clone();
+    preferences.connect_clicked(move |_| settings_queue.show_preferences());
     let clear = gtk::Button::builder()
         .icon_name("edit-clear-all-symbolic")
         .tooltip_text("Clear download history")
@@ -265,9 +245,7 @@ fn build_ui(app: &adw::Application) {
         #[weak]
         window,
         #[weak]
-        list,
-        #[weak]
-        stack,
+        queue,
         move |_| {
             let dialog = gtk::Dialog::builder()
                 .title("Add Download")
@@ -302,6 +280,12 @@ fn build_ui(app: &adw::Application) {
             connections.set_margin_end(18);
             connections.set_margin_bottom(12);
             dialog.content_area().append(&connections);
+            let start_paused = gtk::CheckButton::with_label("Add paused");
+            start_paused.set_active(!queue.starts_automatically());
+            start_paused.set_margin_start(18);
+            start_paused.set_margin_end(18);
+            start_paused.set_margin_bottom(12);
+            dialog.content_area().append(&start_paused);
             let validation = gtk::Label::new(None);
             validation.add_css_class("error");
             validation.set_margin_start(18);
@@ -315,9 +299,7 @@ fn build_ui(app: &adw::Application) {
                 #[weak]
                 window,
                 #[weak]
-                list,
-                #[weak]
-                stack,
+                queue,
                 move |dialog, response| {
                     if response == gtk::ResponseType::Accept {
                         let text = entry.text().to_string();
@@ -352,21 +334,20 @@ fn build_ui(app: &adw::Application) {
                                     ));
                                 }
                                 let parallel = connections.is_active();
+                                let paused = start_paused.is_active();
                                 chooser.connect_response(glib::clone!(
                                     #[weak]
-                                    list,
-                                    #[weak]
-                                    stack,
+                                    queue,
                                     move |chooser, response| {
                                         if response == gtk::ResponseType::Accept {
                                             if let Some(folder) =
                                                 chooser.file().and_then(|file| file.path())
                                             {
                                                 if let Some(mediafire::Share::Folder(key)) = mediafire::share(&url) {
-                                                    select_mediafire_files(key.to_owned(), folder, parallel, &list, &stack);
+                                                    select_mediafire_files(key.to_owned(), folder, parallel, paused, &queue);
                                                 } else {
                                                     let job = direct::Job::new(&url, folder, !parsed_headers.is_empty(), parallel);
-                                                    queue_download(job, parsed_headers.clone(), &list, &stack);
+                                                    queue.add(job, parsed_headers.clone(), paused);
                                                 }
                                             }
                                         }
@@ -394,17 +375,17 @@ fn build_ui(app: &adw::Application) {
 enum Update {
     Name(String),
     Progress(u64, Option<u64>),
-    Finished(Box<direct::Job>, Result<PathBuf, direct::Failure>),
+    Finished(Box<direct::Job>, queue::Finished),
 }
 
 fn select_mediafire_files(
     key: String,
     folder: PathBuf,
     parallel: bool,
-    list: &gtk::ListBox,
-    stack: &gtk::Stack,
+    paused: bool,
+    queue: &std::rc::Rc<queue::Queue>,
 ) {
-    let Some(window) = list.root().and_downcast::<gtk::Window>() else {
+    let Some(window) = queue.parent() else {
         return;
     };
     let dialog = gtk::Dialog::builder()
@@ -446,9 +427,7 @@ fn select_mediafire_files(
             #[weak]
             dialog,
             #[weak]
-            list,
-            #[weak]
-            stack,
+            queue,
             #[upgrade_or]
             glib::ControlFlow::Break,
             move || {
@@ -497,9 +476,7 @@ fn select_mediafire_files(
                         let folder = folder.clone();
                         dialog.connect_response(glib::clone!(
                             #[weak]
-                            list,
-                            #[weak]
-                            stack,
+                            queue,
                             move |dialog, response| {
                                 if response == gtk::ResponseType::Accept {
                                     for (choice, url) in &files_with_choices {
@@ -510,7 +487,7 @@ fn select_mediafire_files(
                                                 false,
                                                 parallel,
                                             );
-                                            queue_download(job, Default::default(), &list, &stack);
+                                            queue.add(job, Default::default(), paused);
                                         }
                                     }
                                     dialog.close();
@@ -527,186 +504,6 @@ fn select_mediafire_files(
     dialog.present();
 }
 
-fn queue_download(
-    job: direct::Job,
-    headers: reqwest::header::HeaderMap,
-    list: &gtk::ListBox,
-    stack: &gtk::Stack,
-) {
-    match job.save(&direct::store_path()) {
-        Ok(()) => start_download(job, headers, false, list),
-        Err(error) => list.append(
-            &adw::ActionRow::builder()
-                .use_markup(false)
-                .title(job.name())
-                .subtitle(format!("Failed: {}", direct::error_message(&error)))
-                .build(),
-        ),
-    }
-    stack.set_visible_child_name("downloads");
-}
-
-fn start_download(
-    mut job: direct::Job,
-    headers: reqwest::header::HeaderMap,
-    keep_both: bool,
-    list: &gtk::ListBox,
-) {
-    let row = adw::ActionRow::builder()
-        .use_markup(false)
-        .title(job.name())
-        .subtitle("Starting…")
-        .build();
-    row.set_widget_name("shelter-active");
-    let progress = gtk::ProgressBar::builder()
-        .width_request(180)
-        .valign(gtk::Align::Center)
-        .build();
-    row.add_suffix(&progress);
-    let paused = Arc::new((Mutex::new(false), Condvar::new()));
-    let pause = gtk::Button::builder()
-        .icon_name("media-playback-pause-symbolic")
-        .tooltip_text("Pause download")
-        .valign(gtk::Align::Center)
-        .build();
-    let pause_state = paused.clone();
-    pause.connect_clicked(glib::clone!(
-        #[weak]
-        row,
-        move |button| {
-            let (lock, wake) = &*pause_state;
-            let mut is_paused = lock.lock().unwrap();
-            *is_paused = !*is_paused;
-            if *is_paused {
-                button.set_icon_name("media-playback-start-symbolic");
-                button.set_tooltip_text(Some("Resume download"));
-                row.set_subtitle("Paused");
-            } else {
-                button.set_icon_name("media-playback-pause-symbolic");
-                button.set_tooltip_text(Some("Pause download"));
-                row.set_subtitle("Resuming…");
-                wake.notify_one();
-            }
-        }
-    ));
-    row.add_suffix(&pause);
-    let cancel = gtk::Button::builder()
-        .icon_name("process-stop-symbolic")
-        .tooltip_text("Cancel download")
-        .valign(gtk::Align::Center)
-        .build();
-    row.add_suffix(&cancel);
-    list.append(&row);
-    let filter_list = list.downgrade();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_flag = cancelled.clone();
-    let cancel_pause = paused.clone();
-    cancel.connect_clicked(glib::clone!(
-        #[weak]
-        row,
-        #[weak]
-        pause,
-        move |button| {
-            let _guard = cancel_pause.0.lock().unwrap();
-            cancel_flag.store(true, Ordering::Relaxed);
-            cancel_pause.1.notify_one();
-            button.set_sensitive(false);
-            pause.set_sensitive(false);
-            row.set_subtitle("Cancelling…");
-        }
-    ));
-    let (sender, receiver) = mpsc::channel();
-    let started = Instant::now();
-    let worker_paused = paused.clone();
-    let worker_cancelled = cancelled.clone();
-    std::thread::spawn(move || {
-        let controls = direct::Controls {
-            updates: &sender,
-            cancelled: &worker_cancelled,
-            paused: &worker_paused,
-        };
-        let result = direct::download(
-            &mut job,
-            &direct::store_path(),
-            &headers,
-            keep_both,
-            &controls,
-        )
-        .map_err(|error| {
-            direct::Failure::new(error.as_ref(), worker_cancelled.load(Ordering::Relaxed))
-        });
-        let _ = sender.send(Update::Finished(Box::new(job), result));
-    });
-    glib::timeout_add_local(Duration::from_millis(200), move || {
-        while let Ok(update) = receiver.try_recv() {
-            match update {
-                Update::Name(name) => row.set_title(&name),
-                Update::Progress(bytes, total) => {
-                    if cancelled.load(Ordering::Relaxed) || *paused.0.lock().unwrap() {
-                        continue;
-                    }
-                    let downloaded = bytes as f64 / 1_000_000.0;
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                    let speed = downloaded / elapsed;
-                    let status = match total {
-                        Some(total) => {
-                            let remaining = estimate_remaining(bytes, total, elapsed)
-                                .map(|seconds| format!(" · ~{}s remaining", seconds))
-                                .unwrap_or_default();
-                            format!(
-                                "Downloading · {:.1} of {:.1} MB · {:.1} MB/s average{}",
-                                downloaded,
-                                total as f64 / 1_000_000.0,
-                                speed,
-                                remaining
-                            )
-                        }
-                        None => {
-                            format!("Downloading · {downloaded:.1} MB · {speed:.1} MB/s average")
-                        }
-                    };
-                    row.set_subtitle(&status);
-                    if let Some(total) = total.filter(|total| *total > 0) {
-                        progress.set_fraction((bytes as f64 / total as f64).min(1.0));
-                    } else {
-                        progress.pulse();
-                    }
-                }
-                Update::Finished(job, result) => {
-                    cancel.set_visible(false);
-                    pause.set_visible(false);
-                    let Some(list) = filter_list.upgrade() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    match result {
-                        Ok(path) => {
-                            progress.set_fraction(1.0);
-                            row.set_subtitle(&format!("Saved to {}", path.display()));
-                            add_open_button(&row, path);
-                            if record_history(&row, Some(job.id())) {
-                                if let Err(error) = job.forget(&direct::store_path()) {
-                                    row.set_subtitle(&format!(
-                                        "{} · Could not finish saving recovery state: {error}",
-                                        row.subtitle().unwrap_or_default()
-                                    ));
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            row.set_subtitle(&error.status());
-                            row.set_widget_name("shelter-retry");
-                            add_retry_button(&row, &list, *job, error.conflict);
-                        }
-                    }
-                    list.invalidate_filter();
-                    return glib::ControlFlow::Break;
-                }
-            }
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
 fn report_error(window: &gtk::Window, title: &str, detail: &str) {
     let dialog = gtk::MessageDialog::builder()
         .transient_for(window)
@@ -718,100 +515,6 @@ fn report_error(window: &gtk::Window, title: &str, detail: &str) {
         .build();
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.present();
-}
-
-fn add_retry_button(row: &adw::ActionRow, list: &gtk::ListBox, job: direct::Job, conflict: bool) {
-    let label = if conflict { "Keep Both…" } else { "Retry" };
-    let button = gtk::Button::with_label(label);
-    button.set_valign(gtk::Align::Center);
-    button.connect_clicked(glib::clone!(
-        #[weak]
-        row,
-        #[weak]
-        list,
-        move |_| {
-            if !conflict && !job.needs_headers {
-                list.remove(&row);
-                start_download(job.clone(), Default::default(), false, &list);
-                return;
-            }
-            let Some(window) = row.root().and_downcast::<gtk::Window>() else {
-                return;
-            };
-            let title = if conflict {
-                "Keep Both Files?"
-            } else {
-                "Retry Download"
-            };
-            let dialog = gtk::Dialog::builder()
-                .title(title)
-                .transient_for(&window)
-                .modal(true)
-                .build();
-            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-            dialog.add_button(
-                if conflict { "Keep Both" } else { "Retry" },
-                gtk::ResponseType::Accept,
-            );
-            let content = dialog.content_area();
-            content.set_spacing(12);
-            content.set_margin_start(18);
-            content.set_margin_end(18);
-            if conflict {
-                content.append(&gtk::Label::new(Some(
-                    "Shelter will save this download under a numbered name.",
-                )));
-            }
-            let headers = gtk::TextView::builder()
-                .height_request(80)
-                .monospace(true)
-                .build();
-            if job.needs_headers {
-                content.append(&gtk::Label::new(Some(
-                    "Re-enter the original request headers.",
-                )));
-                content.append(&headers);
-            }
-            let validation = gtk::Label::new(None);
-            validation.add_css_class("error");
-            content.append(&validation);
-            let job = job.clone();
-            dialog.connect_response(glib::clone!(
-                #[weak]
-                row,
-                #[weak]
-                list,
-                move |dialog, response| {
-                    if response == gtk::ResponseType::Accept {
-                        let buffer = headers.buffer();
-                        let parsed = parse_request_headers(&buffer.text(
-                            &buffer.start_iter(),
-                            &buffer.end_iter(),
-                            false,
-                        ));
-                        match parsed {
-                            Ok(headers) if !job.needs_headers || !headers.is_empty() => {
-                                list.remove(&row);
-                                start_download(job.clone(), headers, conflict, &list);
-                            }
-                            Ok(_) => {
-                                validation
-                                    .set_text("Enter the request headers used for this download.");
-                                return;
-                            }
-                            Err(error) => {
-                                validation.set_text(&error);
-                                return;
-                            }
-                        }
-                    }
-                    dialog.close();
-                }
-            ));
-            dialog.present();
-        }
-    ));
-    row.add_suffix(&button);
 }
 
 fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
@@ -1043,6 +746,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
 
     fn download(
         url: &url::Url,
@@ -1064,6 +769,7 @@ mod tests {
                 cancelled,
                 paused,
                 updates: sender,
+                yield_when_paused: false,
             },
         )
     }
@@ -1151,6 +857,7 @@ mod tests {
             cancelled: &AtomicBool::new(false),
             paused: &(Mutex::new(false), Condvar::new()),
             updates: &updates,
+            yield_when_paused: false,
         };
         assert!(direct::download(&mut job, &store, &Default::default(), false, &controls).is_err());
         drop(job);
@@ -1198,6 +905,7 @@ mod tests {
             cancelled: &AtomicBool::new(false),
             paused: &(Mutex::new(false), Condvar::new()),
             updates: &updates,
+            yield_when_paused: false,
         };
         assert!(
             direct::download(&mut job, &store, &Default::default(), false, &controls)
@@ -1298,6 +1006,7 @@ mod tests {
             cancelled: &AtomicBool::new(false),
             paused: &(Mutex::new(false), Condvar::new()),
             updates: &updates,
+            yield_when_paused: false,
         };
         let result = direct::download(&mut job, &store, &Default::default(), false, &controls);
         worker.join().unwrap();
