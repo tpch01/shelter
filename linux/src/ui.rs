@@ -199,6 +199,13 @@ impl Library {
             .show_end_title_buttons(false)
             .css_classes(["flat"])
             .build();
+        #[cfg(target_os = "macos")]
+        {
+            // AppKit always draws these controls at the window's leading edge.
+            header.set_show_start_title_buttons(false);
+            sidebar_header.set_show_start_title_buttons(true);
+            sidebar_header.set_centering_policy(adw::CenteringPolicy::Loose);
+        }
         let sidebar_search = gtk::ToggleButton::builder()
             .icon_name("edit-find-symbolic")
             .tooltip_text("Buscar descargas")
