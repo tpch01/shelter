@@ -194,18 +194,9 @@ impl Library {
 
         let sidebar_header = adw::HeaderBar::builder()
             .title_widget(&adw::WindowTitle::new("Shelter", ""))
-            .centering_policy(adw::CenteringPolicy::Strict)
-            .show_start_title_buttons(false)
             .show_end_title_buttons(false)
-            .css_classes(["flat"])
+            .css_classes(["flat", "shelter-navigation-header"])
             .build();
-        #[cfg(target_os = "macos")]
-        {
-            // AppKit always draws these controls at the window's leading edge.
-            header.set_show_start_title_buttons(false);
-            sidebar_header.set_show_start_title_buttons(true);
-            sidebar_header.set_centering_policy(adw::CenteringPolicy::Loose);
-        }
         let sidebar_search = gtk::ToggleButton::builder()
             .icon_name("edit-find-symbolic")
             .tooltip_text("Buscar descargas")
@@ -279,19 +270,21 @@ impl Library {
         sidebar_tools.set_margin_top(6);
         sidebar_tools.set_margin_bottom(6);
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        sidebar.add_css_class("sidebar");
-        sidebar.add_css_class("shelter-navigation");
-        sidebar.set_width_request(200);
-        sidebar.set_hexpand(false);
         sidebar.append(&sidebar_header);
         sidebar.append(&search_bar);
         sidebar.append(&sidebar_scroll);
         sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         sidebar.append(&sidebar_tools);
 
-        let layout = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        layout.append(&sidebar);
-        layout.append(&toolbar);
+        let layout = adw::OverlaySplitView::builder()
+            .sidebar(&sidebar)
+            .content(&toolbar)
+            .min_sidebar_width(200.0)
+            .max_sidebar_width(224.0)
+            .sidebar_width_fraction(0.2)
+            .enable_show_gesture(false)
+            .enable_hide_gesture(false)
+            .build();
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
