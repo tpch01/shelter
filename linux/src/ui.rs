@@ -467,12 +467,15 @@ pub struct Detail {
     pub kind: &'static str,
     pub amount: Option<String>,
     pub progress: Option<f64>,
+    pub indeterminate: bool,
     pub speed: Option<String>,
     pub eta: Option<String>,
     pub message: Option<String>,
     pub tags: Vec<String>,
     pub file: Option<std::path::PathBuf>,
     pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub completed_at: Option<u64>,
 }
 
 pub struct DetailsPane {
@@ -480,6 +483,10 @@ pub struct DetailsPane {
     pub close: gtk::Button,
     pub primary: gtk::Button,
     pub more: gtk::Button,
+    pub copy_source: gtk::Button,
+    pub edit_tags: gtk::Button,
+    toasts: adw::ToastOverlay,
+    primary_content: adw::ButtonContent,
     name: gtk::Label,
     origin: gtk::Label,
     source: gtk::Label,
@@ -487,15 +494,20 @@ pub struct DetailsPane {
     state_icon: gtk::Image,
     status: gtk::Box,
     progress: gtk::ProgressBar,
+    percent: gtk::Label,
     message: gtk::Label,
-    amount: adw::ActionRow,
+    amount: gtk::Label,
+    transfer: adw::PreferencesGroup,
     speed: adw::ActionRow,
     eta: adw::ActionRow,
+    location: adw::PreferencesGroup,
     folder: adw::ActionRow,
     file: adw::ActionRow,
-    tags: adw::ActionRow,
+    tags: gtk::Label,
     activity: adw::PreferencesGroup,
     created: adw::ActionRow,
+    started: adw::ActionRow,
+    completed: adw::ActionRow,
 }
 
 impl DetailsPane {
@@ -521,13 +533,33 @@ impl DetailsPane {
         let identity = gtk::Box::new(gtk::Orientation::Vertical, 5);
         let name = detail_label();
         name.add_css_class("title-2");
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_lines(2);
         let origin = detail_label();
-        origin.add_css_class("heading");
+        origin.add_css_class("caption-heading");
         let source = detail_label();
         source.add_css_class("dim-label");
+        source.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        source.set_lines(2);
+        source.set_hexpand(true);
+        let copy_source = icon_button("edit-copy-symbolic", "Copiar enlace de origen");
+        copy_source.add_css_class("flat");
+        copy_source.set_valign(gtk::Align::Start);
+        let source_line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        source_line.append(&source);
+        source_line.append(&copy_source);
+        let tags = detail_label();
+        tags.add_css_class("caption");
+        let edit_tags = icon_button("list-add-symbolic", "Editar etiquetas");
+        edit_tags.add_css_class("flat");
+        edit_tags.set_valign(gtk::Align::Center);
+        let tag_line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        tag_line.append(&edit_tags);
+        tag_line.append(&tags);
         identity.append(&name);
         identity.append(&origin);
-        identity.append(&source);
+        identity.append(&source_line);
+        identity.append(&tag_line);
         body.append(&identity);
 
         let state_block = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -539,17 +571,31 @@ impl DetailsPane {
         let state = gtk::Label::new(None);
         status.append(&state_icon);
         status.append(&state);
-        state_block.append(&status);
-        let progress = gtk::ProgressBar::builder().show_text(true).build();
+        let percent = gtk::Label::builder()
+            .halign(gtk::Align::End)
+            .hexpand(true)
+            .css_classes(["numeric", "caption-heading"])
+            .build();
+        let state_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        state_line.append(&status);
+        state_line.append(&percent);
+        state_block.append(&state_line);
+        let progress = gtk::ProgressBar::new();
         accessible_label(&progress, "Progreso de la descarga");
         state_block.append(&progress);
+        let amount = detail_label();
+        amount.add_css_class("numeric");
+        amount.add_css_class("caption");
+        state_block.append(&amount);
         let message = detail_label();
         message.add_css_class("dim-label");
         state_block.append(&message);
         body.append(&state_block);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let primary_content = adw::ButtonContent::new();
         let primary = gtk::Button::builder()
+            .child(&primary_content)
             .css_classes(["suggested-action"])
             .build();
         let more = icon_button("view-more-symbolic", "Más acciones de la descarga");
@@ -560,7 +606,6 @@ impl DetailsPane {
         let transfer = adw::PreferencesGroup::builder()
             .title("Transferencia")
             .build();
-        let amount = detail_row(&transfer, "Descargado");
         let speed = detail_row(&transfer, "Velocidad de descarga");
         let eta = detail_row(&transfer, "Tiempo restante");
         body.append(&transfer);
@@ -568,24 +613,39 @@ impl DetailsPane {
         let location = adw::PreferencesGroup::builder().title("Ubicación").build();
         let folder = detail_row(&location, "Destino");
         let file = detail_row(&location, "Archivo guardado");
-        let tags = detail_row(&location, "Etiquetas");
         body.append(&location);
 
         let activity = adw::PreferencesGroup::builder().title("Actividad").build();
-        let created = detail_row(&activity, "Añadido");
+        let [completed, started, created] = [
+            ("Completado", "shelter-completed-symbolic", "success"),
+            ("Iniciado", "media-playback-start-symbolic", "accent"),
+            ("Añadido", "list-add-symbolic", "accent"),
+        ]
+        .map(|(title, icon, tone)| {
+            let row = detail_row(&activity, title);
+            let image = gtk::Image::from_icon_name(icon);
+            image.add_css_class(tone);
+            row.add_prefix(&image);
+            row
+        });
         body.append(&activity);
-        widget.append(
-            &gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .vexpand(true)
-                .child(&body)
-                .build(),
-        );
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&body)
+            .build();
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&scroll));
+        toasts.set_vexpand(true);
+        widget.append(&toasts);
         Self {
             widget,
             close,
             primary,
             more,
+            copy_source,
+            edit_tags,
+            toasts,
+            primary_content,
             name,
             origin,
             source,
@@ -593,19 +653,28 @@ impl DetailsPane {
             state_icon,
             status,
             progress,
+            percent,
             message,
             amount,
+            transfer,
             speed,
             eta,
+            location,
             folder,
             file,
             tags,
             activity,
             created,
+            started,
+            completed,
         }
     }
 
-    pub fn update(&self, detail: &Detail, primary: Option<&str>) {
+    pub fn source_copied(&self) {
+        self.toasts.add_toast(adw::Toast::new("Enlace copiado"));
+    }
+
+    pub fn update(&self, detail: &Detail, primary: Option<(&str, &str)>) {
         let host = detail
             .source
             .as_deref()
@@ -616,7 +685,14 @@ impl DetailsPane {
             |host| format!("{} · {host}", detail.kind),
         );
         let tags = (!detail.tags.is_empty()).then(|| detail.tags.join(", "));
-        let created = recorded_date(detail.created_at).and_then(|date| date.format("%x %X").ok());
+        let percent = detail
+            .progress
+            .map(|fraction| format!("{:.0}%", fraction * 100.0));
+        let date_and_time =
+            |timestamp| recorded_date(timestamp).and_then(|date| date.format("%x %X").ok());
+        let created = date_and_time(detail.created_at);
+        let started = detail.started_at.and_then(date_and_time);
+        let completed = detail.completed_at.and_then(date_and_time);
         let folder = detail
             .destination
             .as_deref()
@@ -627,6 +703,9 @@ impl DetailsPane {
             (&self.origin, Some(origin.as_str())),
             (&self.source, detail.source.as_deref()),
             (&self.state, Some(detail.state)),
+            (&self.percent, percent.as_deref()),
+            (&self.amount, detail.amount.as_deref()),
+            (&self.tags, tags.as_deref()),
             (
                 &self.message,
                 detail.message.as_deref().filter(|text| !text.is_empty()),
@@ -638,25 +717,42 @@ impl DetailsPane {
                 label.set_text(text);
             }
         }
+        if self.name.tooltip_text().as_deref() != Some(detail.name.as_str()) {
+            self.name.set_tooltip_text(Some(&detail.name));
+        }
+        if self.source.tooltip_text().as_deref() != detail.source.as_deref() {
+            self.source.set_tooltip_text(detail.source.as_deref());
+        }
+        self.copy_source.set_visible(detail.source.is_some());
         self.state_icon.set_icon_name(Some(detail.icon));
         set_status_tone(&self.status, detail.tone);
-        self.progress.set_visible(detail.progress.is_some());
+        self.progress
+            .set_visible(detail.progress.is_some() || detail.indeterminate);
+        set_status_tone(&self.progress, detail.tone);
         if let Some(fraction) = detail.progress {
             self.progress.set_fraction(fraction);
+        } else if detail.indeterminate {
+            self.progress.pulse();
         }
         self.primary.set_visible(primary.is_some());
-        if let Some(label) = primary {
-            self.primary.set_label(label);
+        if let Some((label, icon)) = primary {
+            self.primary_content.set_label(label);
+            self.primary_content.set_icon_name(icon);
         }
-        self.activity.set_visible(created.is_some());
+        self.transfer
+            .set_visible(detail.speed.is_some() || detail.eta.is_some());
+        self.location
+            .set_visible(folder.is_some() || file.is_some());
+        self.activity
+            .set_visible(created.is_some() || started.is_some() || completed.is_some());
         for (row, value) in [
-            (&self.amount, Some(detail.amount.as_deref().unwrap_or("—"))),
-            (&self.speed, Some(detail.speed.as_deref().unwrap_or("—"))),
+            (&self.speed, detail.speed.as_deref()),
             (&self.eta, detail.eta.as_deref()),
             (&self.folder, folder.as_deref()),
             (&self.file, file.as_deref()),
-            (&self.tags, tags.as_deref()),
             (&self.created, created.as_deref()),
+            (&self.started, started.as_deref()),
+            (&self.completed, completed.as_deref()),
         ] {
             row.set_visible(value.is_some());
             if let Some(text) = value {

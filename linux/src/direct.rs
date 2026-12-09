@@ -36,6 +36,8 @@ pub struct Job {
     pub queue_state: QueueState,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -236,6 +238,7 @@ impl Job {
             failure: None,
             queue_state: QueueState::Interrupted,
             created_at: gtk::glib::real_time().max(0) as u64,
+            started_at: None,
         }
     }
 

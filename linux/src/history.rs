@@ -18,6 +18,10 @@ pub struct HistoryEntry {
     pub size: Option<u64>,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
     #[serde(default)]
     pub owned_file: Option<crate::direct::OwnedFile>,
 }
@@ -155,7 +159,9 @@ mod tests {
             recipe: None,
             path: None,
             size: None,
-            created_at: 0,
+            created_at: 1_000_000,
+            started_at: Some(2_000_000),
+            completed_at: Some(3_000_000),
             owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),
@@ -177,6 +183,9 @@ mod tests {
         let store = HistoryStore::new(path.clone());
         let entries = store.load_with_ids().unwrap();
         assert!(entries.iter().all(|entry| entry.id.is_some()));
+        assert!(entries
+            .iter()
+            .all(|entry| entry.started_at.is_none() && entry.completed_at.is_none()));
         assert_ne!(entries[0].id, entries[1].id);
         assert_eq!(entries, store.load_with_ids().unwrap());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -195,6 +204,8 @@ mod tests {
                 path: None,
                 size: None,
                 created_at: 0,
+                started_at: None,
+                completed_at: None,
                 owned_file: None,
                 name: "file".into(),
                 status: "Completed".into()
@@ -219,6 +230,8 @@ mod tests {
             path: None,
             size: None,
             created_at: 0,
+            started_at: None,
+            completed_at: None,
             owned_file: None,
         };
         store.append(record).unwrap();
@@ -242,6 +255,8 @@ mod tests {
             path: None,
             size: None,
             created_at: 0,
+            started_at: None,
+            completed_at: None,
             owned_file: None,
             name: "file.zip".into(),
             status: "Completed".into(),

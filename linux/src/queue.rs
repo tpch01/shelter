@@ -452,6 +452,8 @@ impl Queue {
     fn start(self: &Rc<Self>, entry: &Rc<Entry>) {
         let mut job = entry.job.borrow().clone();
         job.queue_state = direct::QueueState::Interrupted;
+        job.started_at
+            .get_or_insert_with(|| glib::real_time().max(0) as u64);
         if let Err(error) = job.save(&direct::store_path()) {
             self.display(
                 entry,
@@ -591,6 +593,8 @@ impl Queue {
                     recipe: Some(job.recipe()),
                     size: job.progress().map(|(bytes, _)| bytes).or(Some(0)),
                     created_at: job.created_at,
+                    started_at: job.started_at,
+                    completed_at: Some(glib::real_time().max(0) as u64),
                     owned_file: job.completed_file(&path),
                     path: Some(path),
                 };
@@ -973,10 +977,13 @@ impl Queue {
                     Some(_) => "MediaFire",
                     None => "Descarga directa",
                 },
-                amount: metrics.map(Metrics::amount),
+                amount: Some(
+                    metrics.map_or_else(|| glib::format_size(0).to_string(), Metrics::amount),
+                ),
                 progress,
+                indeterminate: status == Status::Active && progress.is_none(),
                 speed: metrics
-                    .filter(|_| status == Status::Active)
+                    .filter(|metrics| status == Status::Active && metrics.speed.is_some())
                     .map(Metrics::speed_text),
                 eta: metrics
                     .filter(|_| status == Status::Active)
@@ -988,6 +995,8 @@ impl Queue {
                 tags: self.tags_for_id(Some(job.id())),
                 file: None,
                 created_at: job.created_at,
+                started_at: job.started_at,
+                completed_at: None,
             });
         }
         let item = self.find_history(row)?;
@@ -1029,11 +1038,14 @@ impl Queue {
             file,
             amount: item.size.map(|bytes| glib::format_size(bytes).to_string()),
             progress: (outcome == history::Outcome::Completed).then_some(1.0),
+            indeterminate: false,
             speed: None,
             eta: None,
             tags: self.tags_for_id(item.id.as_deref()),
             message: (outcome != history::Outcome::Completed).then_some(item.status),
             created_at: item.created_at,
+            started_at: item.started_at,
+            completed_at: item.completed_at,
         })
     }
 
@@ -1083,6 +1095,25 @@ impl Queue {
                 }
             }
         ));
+        self.details.copy_source.connect_clicked(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |_| {
+                if let Some(row) = queue.single_selected() {
+                    queue.file_action(&row, FileAction::Copy);
+                    queue.details.source_copied();
+                }
+            }
+        ));
+        self.details.edit_tags.connect_clicked(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |_| {
+                if let Some(row) = queue.single_selected() {
+                    queue.edit_tags(vec![row]);
+                }
+            }
+        ));
     }
 
     fn single_selected(&self) -> Option<adw::ActionRow> {
@@ -1104,13 +1135,17 @@ impl Queue {
             return;
         };
         let primary = if detail.file.is_some() {
-            Some("Abrir")
+            Some(("Abrir", "document-open-symbolic"))
         } else {
             self.find_transfer(&row)
                 .and_then(|entry| match entry.status.get() {
-                    Status::Waiting | Status::Active => Some("Pausar"),
-                    Status::Paused => Some("Reanudar"),
-                    Status::Failed | Status::Cancelled => Some("Reintentar"),
+                    Status::Waiting | Status::Active => {
+                        Some(("Pausar", "media-playback-pause-symbolic"))
+                    }
+                    Status::Paused => Some(("Reanudar", "media-playback-start-symbolic")),
+                    Status::Failed | Status::Cancelled => {
+                        Some(("Reintentar", "view-refresh-symbolic"))
+                    }
                     Status::Pausing | Status::Cancelling => None,
                 })
         };
