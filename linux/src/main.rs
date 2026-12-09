@@ -27,9 +27,33 @@ fn main() -> glib::ExitCode {
                 .add_resource_path("/io/github/tpch01/Shelter/icons");
         }
         gtk::Window::set_default_icon_name(APP_ID);
+        #[cfg(target_os = "macos")]
+        set_macos_app_icon();
     });
     app.connect_activate(build_ui);
     app.run()
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_app_icon() {
+    use gtk::gio;
+    use objc2::{rc::autoreleasepool, AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let png = gio::resources_lookup_data(
+        "/io/github/tpch01/Shelter/icons/256x256/apps/io.github.tpch01.Shelter.png",
+        gio::ResourceLookupFlags::NONE,
+    )
+    .expect("embedded Shelter icon");
+    autoreleasepool(|_| {
+        let main_thread = MainThreadMarker::new().expect("GTK starts on the main thread");
+        let app = NSApplication::sharedApplication(main_thread);
+        let data = NSData::with_bytes(png.as_ref());
+        let icon = NSImage::initWithData(NSImage::alloc(), &data).expect("valid Shelter icon PNG");
+        // SAFETY: The icon is a live, non-null NSImage and AppKit retains it.
+        unsafe { app.setApplicationIconImage(Some(&icon)) };
+    });
 }
 
 fn build_ui(app: &adw::Application) {
