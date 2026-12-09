@@ -4,6 +4,7 @@ mod history;
 mod mediafire;
 mod queue;
 mod tags;
+mod traffic;
 mod ui;
 use gtk::glib;
 use std::path::PathBuf;
@@ -24,6 +25,13 @@ fn main() -> glib::ExitCode {
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::IconTheme::for_display(&display)
                 .add_resource_path("/io/github/tpch01/Shelter/icons");
+            let css = gtk::CssProvider::new();
+            css.load_from_data(include_str!("../data/shelter.css"));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
         }
         gtk::Window::set_default_icon_name(APP_ID);
     });
@@ -41,14 +49,14 @@ fn build_ui(app: &adw::Application) {
     let list = &library.list;
     let stack = &library.stack;
     let add = &library.add;
-    let header = &library.header;
-    let queue = queue::Queue::new(list, stack, &library.table_header);
+    let queue = queue::Queue::new(list, stack);
     queue.restore();
     queue.attach_tag_filter(&library);
-    header.pack_end(&queue.actions());
+    queue.attach_header(&library);
+    library.sidebar_tools.append(&queue.actions());
     let details = ui::icon_button("shelter-details-symbolic", "Download Details");
     details.set_sensitive(false);
-    header.pack_end(&details);
+    library.sidebar_tools.append(&details);
     list.connect_selected_rows_changed(glib::clone!(
         #[weak]
         details,
@@ -87,7 +95,17 @@ fn build_ui(app: &adw::Application) {
         .tooltip_text("Download preferences")
         .build();
     ui::accessible_label(&preferences, "Download preferences");
-    header.pack_end(&preferences);
+    library.sidebar_tools.append(&preferences);
+    ui::action(
+        &window,
+        "preferences",
+        &["<Primary>comma"],
+        glib::clone!(
+            #[weak]
+            queue,
+            move || queue.show_preferences()
+        ),
+    );
     let settings_queue = queue.clone();
     preferences.connect_clicked(move |_| settings_queue.show_preferences());
     add.connect_clicked(glib::clone!(
@@ -554,6 +572,7 @@ mod tests {
                 paused,
                 updates: sender,
                 yield_when_paused: false,
+                traffic: None,
             },
         )
     }
@@ -643,6 +662,7 @@ mod tests {
             paused: &(Mutex::new(false), Condvar::new()),
             updates: &updates,
             yield_when_paused: false,
+            traffic: None,
         };
         assert!(direct::download(&mut job, &store, &Default::default(), false, &controls).is_err());
         drop(job);
@@ -691,6 +711,7 @@ mod tests {
             paused: &(Mutex::new(false), Condvar::new()),
             updates: &updates,
             yield_when_paused: false,
+            traffic: None,
         };
         assert!(
             direct::download(&mut job, &store, &Default::default(), false, &controls)
@@ -787,16 +808,19 @@ mod tests {
         let mut job = direct::Job::new(&url, directory.clone(), false, true);
         job.save(&store).unwrap();
         let (updates, _) = mpsc::channel();
+        let meter = traffic::Meter::new(0);
         let controls = direct::Controls {
             cancelled: &AtomicBool::new(false),
             paused: &(Mutex::new(false), Condvar::new()),
             updates: &updates,
             yield_when_paused: false,
+            traffic: Some(&meter),
         };
         let result = direct::download(&mut job, &store, &Default::default(), false, &controls);
         worker.join().unwrap();
         let bytes = std::fs::read(result.unwrap()).unwrap();
         assert_eq!(bytes.len(), SIZE * 2);
+        assert_eq!(meter.received(), (SIZE * 2) as u64);
         assert!(bytes[..SIZE].iter().all(|byte| *byte == b'a'));
         assert!(bytes[SIZE..].iter().all(|byte| *byte == b'b'));
         std::fs::remove_dir_all(directory).unwrap();

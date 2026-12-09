@@ -1,5 +1,6 @@
 use crate::{
-    direct, estimate_remaining, history, parse_request_headers, report_error, tags, ui, Update,
+    direct, estimate_remaining, history, parse_request_headers, report_error, tags, traffic, ui,
+    Update,
 };
 use adw::prelude::*;
 use gtk::glib;
@@ -26,6 +27,8 @@ struct Settings {
     limit: u32,
     auto_start: bool,
     auto_clear: bool,
+    traffic_mode: traffic::Mode,
+    custom_traffic_kib: u32,
 }
 
 impl Default for Settings {
@@ -34,6 +37,8 @@ impl Default for Settings {
             limit: 3,
             auto_start: true,
             auto_clear: false,
+            traffic_mode: traffic::Mode::Unlimited,
+            custom_traffic_kib: 1024,
         }
     }
 }
@@ -196,7 +201,16 @@ impl Entry {
             Status::Cancelling | Status::Cancelled => ("shelter-cancelled-symbolic", "dim-label"),
             Status::Failed => ("shelter-failed-symbolic", "error"),
         };
-        self.columns.set_state(status.label(), glyph, tone);
+        let label = match status {
+            Status::Waiting => "En espera",
+            Status::Active => "Descargando",
+            Status::Pausing => "Pausando",
+            Status::Paused => "Pausado",
+            Status::Cancelling => "Cancelando",
+            Status::Cancelled => "Cancelado",
+            Status::Failed => "Fallido",
+        };
+        self.columns.set_state(label, glyph, tone);
         if status != Status::Active {
             let amount = self
                 .metrics
@@ -228,9 +242,9 @@ type RowAction = Box<dyn Fn(&Rc<Queue>, &adw::ActionRow)>;
 pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
-    table_header: adw::ActionRow,
     settings_path: PathBuf,
     settings: Cell<Settings>,
+    traffic: Arc<traffic::Meter>,
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
     tag_book: RefCell<tags::Book>,
@@ -238,7 +252,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn new(list: &gtk::ListBox, stack: &gtk::Stack, table_header: &adw::ActionRow) -> Rc<Self> {
+    pub fn new(list: &gtk::ListBox, stack: &gtk::Stack) -> Rc<Self> {
         let settings_path = glib::user_config_dir().join("shelter").join("queue.json");
         let settings = Settings::load(&settings_path).unwrap_or_else(|error| {
             eprintln!("Could not load Shelter queue preferences: {error}");
@@ -247,9 +261,11 @@ impl Queue {
         Rc::new(Self {
             list: list.downgrade(),
             stack: stack.downgrade(),
-            table_header: table_header.clone(),
             settings_path,
             settings: Cell::new(settings),
+            traffic: Arc::new(traffic::Meter::new(
+                settings.traffic_mode.rate(settings.custom_traffic_kib),
+            )),
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
@@ -467,12 +483,14 @@ impl Queue {
         });
         let keep_both = entry.keep_both.get();
         let (sender, receiver) = mpsc::channel();
+        let traffic = self.traffic.clone();
         std::thread::spawn(move || {
             let controls = direct::Controls {
                 updates: &sender,
                 cancelled: &cancelled,
                 paused: &paused,
                 yield_when_paused: true,
+                traffic: Some(&traffic),
             };
             let result = direct::download(
                 &mut job,
@@ -602,7 +620,7 @@ impl Queue {
                             history.status
                         ));
                         entry.columns.set_state(
-                            "Completed",
+                            "Completado",
                             "shelter-completed-symbolic",
                             "success",
                         );
@@ -883,7 +901,7 @@ impl Queue {
     }
 
     fn make_columns(self: &Rc<Self>, row: &adw::ActionRow) -> ui::RowColumns {
-        let columns = ui::RowColumns::new(row, &self.table_header);
+        let columns = ui::RowColumns::new(row);
         let more = ui::icon_button("view-more-symbolic", "Download Row Actions");
         more.add_css_class("flat");
         let queue = Rc::downgrade(self);
@@ -1277,19 +1295,19 @@ impl Queue {
         let (key, label, icon, tone) = match outcome {
             history::Outcome::Completed => (
                 "shelter-completed",
-                "Completed",
+                "Completado",
                 "shelter-completed-symbolic",
                 "success",
             ),
             history::Outcome::Failed => (
                 "shelter-failed",
-                "Failed",
+                "Fallido",
                 "shelter-failed-symbolic",
                 "error",
             ),
             history::Outcome::Cancelled => (
                 "shelter-cancelled",
-                "Cancelled",
+                "Cancelado",
                 "shelter-cancelled-symbolic",
                 "dim-label",
             ),
@@ -1611,6 +1629,219 @@ impl Queue {
         }
     }
 
+    pub fn attach_header(self: &Rc<Self>, library: &ui::Library) {
+        let play = &library.play;
+        let clear = &library.clear;
+        let queue = Rc::downgrade(self);
+        play.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                let action = if queue.targets(BatchAction::Pause, true).is_empty() {
+                    BatchAction::Resume
+                } else {
+                    BatchAction::Pause
+                };
+                queue.apply(action, true);
+            }
+        });
+        let queue = Rc::downgrade(self);
+        clear.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.apply_removal(RemoveAction::Completed);
+            }
+        });
+
+        let rates = &library.rates;
+        let mut sample_at = Instant::now();
+        let mut received = self.traffic.received();
+        let mut rate = String::from("0 KB/s");
+        let queue = Rc::downgrade(self);
+        glib::timeout_add_local(
+            Duration::from_millis(200),
+            glib::clone!(
+                #[weak]
+                play,
+                #[weak]
+                clear,
+                #[weak]
+                rates,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move || {
+                    let Some(queue) = queue.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let can_pause = !queue.targets(BatchAction::Pause, true).is_empty();
+                    let can_resume = !queue.targets(BatchAction::Resume, true).is_empty();
+                    let (icon, label) = if can_pause {
+                        ("media-playback-pause-symbolic", "Pausar descargas")
+                    } else {
+                        ("media-playback-start-symbolic", "Reanudar descargas")
+                    };
+                    if play.icon_name().as_deref() != Some(icon) {
+                        play.set_icon_name(icon);
+                        play.set_tooltip_text(Some(label));
+                        ui::accessible_label(&play, label);
+                    }
+                    play.set_sensitive(can_pause || can_resume);
+                    clear.set_sensitive(
+                        queue
+                            .history
+                            .borrow()
+                            .iter()
+                            .any(|row| row.entry.outcome() == history::Outcome::Completed),
+                    );
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(sample_at);
+                    if elapsed >= Duration::from_millis(750) {
+                        let total = queue.traffic.received();
+                        let bytes_per_second =
+                            (total.saturating_sub(received) as f64 / elapsed.as_secs_f64()) as u64;
+                        let new_rate = if bytes_per_second == 0 {
+                            "0 KB/s".into()
+                        } else {
+                            format!("{}/s", glib::format_size(bytes_per_second))
+                        };
+                        if rate != new_rate {
+                            rates.set_text(&format!("↓ {new_rate}     ↑ 0 KB/s"));
+                            ui::accessible_label(
+                                &rates,
+                                &format!("Descarga: {new_rate}. Subida: 0 KB/s."),
+                            );
+                            rate = new_rate;
+                        }
+                        sample_at = now;
+                        received = total;
+                    }
+                    glib::ControlFlow::Continue
+                }
+            ),
+        );
+        self.attach_traffic_menu(&library.traffic);
+    }
+
+    fn attach_traffic_menu(self: &Rc<Self>, menu: &gtk::MenuButton) {
+        let popover = gtk::Popover::new();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        content.set_margin_start(6);
+        content.set_margin_end(6);
+        content.set_margin_top(6);
+        content.set_margin_bottom(6);
+        for (mode, label) in [
+            (traffic::Mode::Unlimited, "Sin límite"),
+            (traffic::Mode::Balanced, "Equilibrado · 25 MiB/s"),
+            (traffic::Mode::Quiet, "Silencioso · 5 MiB/s"),
+            (traffic::Mode::Custom, "Personalizado…"),
+        ] {
+            let item = gtk::Button::with_label(label);
+            item.add_css_class("flat");
+            let queue = Rc::downgrade(self);
+            item.connect_clicked(glib::clone!(
+                #[weak]
+                popover,
+                #[weak]
+                menu,
+                move |_| {
+                    popover.popdown();
+                    let Some(queue) = queue.upgrade() else {
+                        return;
+                    };
+                    if mode == traffic::Mode::Custom {
+                        queue.custom_traffic_dialog(&menu);
+                    } else {
+                        queue.select_traffic(&menu, mode, None);
+                    }
+                }
+            ));
+            content.append(&item);
+        }
+        popover.set_child(Some(&content));
+        menu.set_popover(Some(&popover));
+        self.refresh_traffic_label(menu);
+    }
+
+    fn select_traffic(&self, menu: &gtk::MenuButton, mode: traffic::Mode, custom: Option<u32>) {
+        let mut settings = self.settings.get();
+        settings.traffic_mode = mode;
+        if let Some(custom) = custom {
+            settings.custom_traffic_kib = custom;
+        }
+        match settings.save(&self.settings_path) {
+            Ok(()) => {
+                self.settings.set(settings);
+                self.traffic
+                    .set_rate(mode.rate(settings.custom_traffic_kib));
+                self.refresh_traffic_label(menu);
+            }
+            Err(error) => self.error("No se pudo guardar el modo de tráfico", &error),
+        }
+    }
+
+    fn refresh_traffic_label(&self, menu: &gtk::MenuButton) {
+        let settings = self.settings.get();
+        if settings.traffic_mode == traffic::Mode::Unlimited {
+            menu.set_label("∞  Sin límite");
+        } else {
+            menu.set_label(settings.traffic_mode.label());
+        }
+        let rate = settings.traffic_mode.rate(settings.custom_traffic_kib);
+        let description = if rate > 0 {
+            format!(
+                "Modo de tráfico: {}. Límite total: {}/s",
+                settings.traffic_mode.label(),
+                glib::format_size_full(rate, glib::FormatSizeFlags::IEC_UNITS)
+            )
+        } else {
+            "Modo de tráfico: sin límite".into()
+        };
+        menu.set_tooltip_text(Some(&description));
+        ui::accessible_label(menu, &description);
+    }
+
+    fn custom_traffic_dialog(self: &Rc<Self>, menu: &gtk::MenuButton) {
+        let Some(window) = self.parent() else {
+            return;
+        };
+        let dialog = gtk::Dialog::builder()
+            .title("Límite de descarga")
+            .transient_for(&window)
+            .modal(true)
+            .build();
+        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+        dialog.add_button("Aplicar", gtk::ResponseType::Accept);
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        let spin = gtk::SpinButton::with_range(1.0, 1_048_576.0, 1.0);
+        spin.set_value(f64::from(self.settings.get().custom_traffic_kib));
+        spin.set_numeric(true);
+        ui::accessible_label(&spin, "Límite total de descarga en KiB por segundo");
+        let area = dialog.content_area();
+        area.set_spacing(8);
+        area.set_margin_start(16);
+        area.set_margin_end(16);
+        area.set_margin_bottom(16);
+        area.append(&gtk::Label::new(Some("Límite total de descarga (KiB/s)")));
+        area.append(&spin);
+        let queue = self.clone();
+        dialog.connect_response(glib::clone!(
+            #[weak]
+            menu,
+            #[weak]
+            spin,
+            move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    spin.update();
+                    queue.select_traffic(
+                        &menu,
+                        traffic::Mode::Custom,
+                        Some(spin.value_as_int() as u32),
+                    );
+                }
+                dialog.close();
+            }
+        ));
+        dialog.present();
+        spin.grab_focus();
+    }
+
     pub fn actions(self: &Rc<Self>) -> gtk::MenuButton {
         let menu = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
@@ -1905,6 +2136,7 @@ impl Queue {
                     limit: limit.value_as_int() as u32,
                     auto_start: auto.is_active(),
                     auto_clear: clear.is_active(),
+                    ..queue.settings.get()
                 };
                 match updated.save(&queue.settings_path) {
                     Ok(()) => {
@@ -2084,6 +2316,7 @@ mod tests {
             paused: &(Mutex::new(true), Condvar::new()),
             updates: &updates,
             yield_when_paused: true,
+            traffic: None,
         };
         let error =
             direct::download(&mut job, &store, &HeaderMap::new(), false, &controls).unwrap_err();

@@ -16,13 +16,13 @@ enum Filter {
 
 impl Filter {
     const PAGES: [(Self, &'static str, &'static str); 7] = [
-        (Self::All, "All Downloads", "shelter-library-symbolic"),
-        (Self::Active, "Active", "shelter-active-symbolic"),
-        (Self::Waiting, "Waiting", "shelter-waiting-symbolic"),
-        (Self::Paused, "Paused", "shelter-paused-symbolic"),
-        (Self::Completed, "Completed", "shelter-completed-symbolic"),
-        (Self::Failed, "Failed", "shelter-failed-symbolic"),
-        (Self::Cancelled, "Cancelled", "shelter-cancelled-symbolic"),
+        (Self::All, "Todas las descargas", "shelter-library-symbolic"),
+        (Self::Active, "Activas", "shelter-active-symbolic"),
+        (Self::Waiting, "En espera", "shelter-waiting-symbolic"),
+        (Self::Paused, "Pausadas", "shelter-paused-symbolic"),
+        (Self::Completed, "Completadas", "shelter-completed-symbolic"),
+        (Self::Failed, "Fallidas", "shelter-failed-symbolic"),
+        (Self::Cancelled, "Canceladas", "shelter-cancelled-symbolic"),
     ];
 
     fn accepts(self, status: &str) -> bool {
@@ -42,8 +42,11 @@ type RowFilter = Box<dyn Fn(&adw::ActionRow) -> bool>;
 
 pub struct Library {
     pub window: adw::ApplicationWindow,
-    pub header: adw::HeaderBar,
-    pub table_header: adw::ActionRow,
+    pub sidebar_tools: gtk::Box,
+    pub rates: gtk::Label,
+    pub play: gtk::Button,
+    pub clear: gtk::Button,
+    pub traffic: gtk::MenuButton,
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
     pub add: gtk::Button,
@@ -57,12 +60,11 @@ impl Library {
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Multiple)
             .activate_on_single_click(false)
-            .css_classes(["boxed-list"])
+            .css_classes(["shelter-table"])
             .build();
         accessible_label(&list, "Downloads");
-        let add = icon_button("list-add-symbolic", "Add Download");
-        add.add_css_class("suggested-action");
-        let empty_add = gtk::Button::with_label("Add Download");
+        let add = icon_button("list-add-symbolic", "Agregar descarga");
+        let empty_add = gtk::Button::with_label("Agregar descarga");
         empty_add.add_css_class("suggested-action");
         empty_add.set_halign(gtk::Align::Center);
         empty_add.connect_clicked(glib::clone!(
@@ -72,23 +74,20 @@ impl Library {
         ));
         let empty = adw::StatusPage::builder()
             .icon_name("shelter-active-symbolic")
-            .title("No Downloads")
+            .title("No hay descargas")
             .css_classes(["compact"])
             .child(&empty_add)
             .build();
         let placeholder = adw::StatusPage::builder()
             .icon_name("edit-find-symbolic")
-            .title("No Downloads Match")
-            .description("Change the search or choose another view.")
+            .title("No hay resultados")
+            .description("Cambia la búsqueda o selecciona otra vista.")
             .css_classes(["compact"])
             .build();
         list.set_placeholder(Some(&placeholder));
         let clamp = adw::Clamp::builder()
             .maximum_size(1440)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(6)
-            .margin_bottom(18)
+            .margin_bottom(12)
             .child(&list)
             .build();
         let scroll = gtk::ScrolledWindow::builder()
@@ -99,51 +98,108 @@ impl Library {
         let table_header = table_heading();
         let toolbar_heading = adw::Clamp::builder()
             .maximum_size(1440)
-            .margin_start(12)
-            .margin_end(12)
             .child(&table_header)
             .build();
         let downloads = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        downloads.set_width_request(855);
+        downloads.set_vexpand(true);
         downloads.append(&toolbar_heading);
         downloads.append(&scroll);
+        let table_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .child(&downloads)
+            .build();
+        let empty_header = table_heading();
+        let empty_heading = adw::Clamp::builder()
+            .maximum_size(1440)
+            .child(&empty_header)
+            .build();
+        let empty_scroll_header = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(&empty_heading)
+            .build();
+        let empty_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        empty.set_vexpand(true);
+        empty_panel.append(&empty_scroll_header);
+        empty_panel.append(&empty);
         let stack = gtk::Stack::new();
-        stack.add_named(&empty, Some("empty"));
-        stack.add_named(&downloads, Some("downloads"));
+        stack.add_named(&empty_panel, Some("empty"));
+        stack.add_named(&table_scroll, Some("downloads"));
         stack.set_visible_child_name("empty");
 
         let header = adw::HeaderBar::new();
-        let title = adw::WindowTitle::new("All Downloads", "");
-        header.set_title_widget(Some(&title));
-        let toggle_sidebar = icon_button("sidebar-show-symbolic", "Show Download Views");
-        toggle_sidebar.set_visible(false);
+        header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        let toggle_sidebar = icon_button("shelter-sidebar-symbolic", "Mostrar barra lateral");
+        let title = gtk::Label::builder()
+            .label("Todas las descargas")
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["title", "heading"])
+            .build();
         header.pack_start(&toggle_sidebar);
-        header.pack_start(&add);
+        header.pack_start(&title);
 
+        let rates = gtk::Label::builder()
+            .label("↓ 0 KB/s     ↑ 0 KB/s")
+            .width_chars(19)
+            .css_classes(["numeric", "shelter-control-group"])
+            .build();
+        rates.set_tooltip_text(Some("Velocidad de descarga de archivos. La subida permanece en cero mientras Shelter solo descargue archivos."));
+        accessible_label(&rates, "Descarga: 0 KB/s. Subida: 0 KB/s.");
+
+        let row_actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row_actions.add_css_class("shelter-control-group");
+        let play = icon_button("media-playback-start-symbolic", "Reanudar descargas");
+        let clear = icon_button("shelter-completed-symbolic", "Quitar entradas completadas");
+        for control in [&add, &play, &clear] {
+            control.add_css_class("flat");
+            row_actions.append(control);
+        }
+
+        let traffic = gtk::MenuButton::builder()
+            .label("Sin límite")
+            .tooltip_text("Modo de tráfico")
+            .css_classes(["shelter-traffic"])
+            .build();
+        accessible_label(&traffic, "Modo de tráfico");
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Search downloads")
+            .placeholder_text("Buscar descargas")
+            .width_chars(17)
             .hexpand(true)
+            .css_classes(["shelter-header-search"])
             .build();
-        accessible_label(&search, "Search downloads");
-        let search_bar = gtk::SearchBar::builder()
-            .child(&search)
-            .key_capture_widget(&list)
+        accessible_label(&search, "Buscar descargas");
+
+        let controls = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(8)
+            .row_spacing(6)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
             .build();
-        search_bar.connect_entry(&search);
-        let search_button = gtk::ToggleButton::builder()
-            .icon_name("system-search-symbolic")
-            .tooltip_text("Search Downloads")
-            .build();
-        accessible_label(&search_button, "Search Downloads");
-        search_bar
-            .bind_property("search-mode-enabled", &search_button, "active")
-            .bidirectional()
-            .sync_create()
-            .build();
-        header.pack_end(&search_button);
+        controls.insert(&rates, -1);
+        controls.insert(&row_actions, -1);
+        controls.insert(&traffic, -1);
+        controls.insert(&search, -1);
+        for index in 0..4 {
+            if let Some(child) = controls.child_at_index(index) {
+                child.set_focusable(false);
+            }
+        }
+        let wide_controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        wide_controls.append(&controls);
+        header.pack_end(&wide_controls);
+
+        let narrow_controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        narrow_controls.set_visible(false);
+        narrow_controls.set_margin_start(6);
+        narrow_controls.set_margin_end(6);
+        narrow_controls.set_margin_bottom(6);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
-        toolbar.add_top_bar(&search_bar);
-        toolbar.set_content(Some(&stack));
+        toolbar.add_top_bar(&narrow_controls);
 
         let navigation = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::Single)
@@ -175,24 +231,36 @@ impl Library {
         let nav_content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         nav_content.append(&navigation);
         nav_content.append(&tag_tools);
-        let side_header = adw::HeaderBar::new();
-        side_header.set_title_widget(Some(&adw::WindowTitle::new("Shelter", "")));
-        side_header.set_show_start_title_buttons(false);
-        side_header.set_show_end_title_buttons(false);
-        let sidebar = adw::ToolbarView::new();
-        sidebar.add_top_bar(&side_header);
-        let sidebar_scroll = gtk::ScrolledWindow::builder()
+        let sidebar_tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        sidebar_tools.set_margin_start(12);
+        sidebar_tools.set_margin_end(12);
+        sidebar_tools.set_margin_bottom(12);
+        nav_content.append(&sidebar_tools);
+        let sidebar = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&nav_content)
             .build();
-        sidebar.set_content(Some(&sidebar_scroll));
         let split = adw::OverlaySplitView::builder()
             .sidebar(&sidebar)
-            .content(&toolbar)
+            .content(&stack)
             .min_sidebar_width(194.0)
             .max_sidebar_width(225.0)
-            .show_sidebar(true)
+            .show_sidebar(false)
             .build();
+        toolbar.set_content(Some(&split));
+        split.connect_show_sidebar_notify(glib::clone!(
+            #[weak]
+            toggle_sidebar,
+            move |split| {
+                let label = if split.shows_sidebar() {
+                    "Ocultar barra lateral"
+                } else {
+                    "Mostrar barra lateral"
+                };
+                toggle_sidebar.set_tooltip_text(Some(label));
+                accessible_label(&toggle_sidebar, label);
+            }
+        ));
         toggle_sidebar.connect_clicked(glib::clone!(
             #[weak]
             split,
@@ -208,23 +276,40 @@ impl Library {
             .default_height(620)
             .width_request(350)
             .height_request(360)
-            .content(&split)
+            .content(&toolbar)
             .build();
-        use adw::BreakpointConditionLengthType::{MaxWidth, MinWidth};
-        let width =
-            |kind, value| adw::BreakpointCondition::new_length(kind, value, adw::LengthUnit::Sp);
-        let narrow = adw::Breakpoint::new(width(MaxWidth, 670.0));
-        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
-        narrow.add_setter(&split, "show-sidebar", Some(&false.to_value()));
-        narrow.add_setter(&toggle_sidebar, "visible", Some(&true.to_value()));
-        narrow.add_setter(&table_header, "visible", Some(&false.to_value()));
-        window.add_breakpoint(narrow);
-        let compact_table = adw::Breakpoint::new(adw::BreakpointCondition::new_and(
-            width(MinWidth, 671.0),
-            width(MaxWidth, 1020.0),
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            850.0,
+            adw::LengthUnit::Sp,
         ));
-        compact_table.add_setter(&table_header, "visible", Some(&false.to_value()));
-        window.add_breakpoint(compact_table);
+        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+        narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
+        narrow.connect_apply(glib::clone!(
+            #[weak]
+            wide_controls,
+            #[weak]
+            narrow_controls,
+            #[weak]
+            controls,
+            move |_| {
+                wide_controls.remove(&controls);
+                narrow_controls.append(&controls);
+            }
+        ));
+        narrow.connect_unapply(glib::clone!(
+            #[weak]
+            wide_controls,
+            #[weak]
+            narrow_controls,
+            #[weak]
+            controls,
+            move |_| {
+                narrow_controls.remove(&controls);
+                wide_controls.append(&controls);
+            }
+        ));
+        window.add_breakpoint(narrow);
 
         let selected = Rc::new(Cell::new(Filter::All));
         let extra_filter: Rc<RefCell<Option<RowFilter>>> = Rc::default();
@@ -268,7 +353,7 @@ impl Library {
                     row.and_then(|row| Filter::PAGES.get(row.index() as usize))
                 {
                     selected.set(*filter);
-                    title.set_title(name);
+                    title.set_text(name);
                     list.invalidate_filter();
                     if split.is_collapsed() {
                         split.set_show_sidebar(false);
@@ -292,11 +377,8 @@ impl Library {
             &["<Primary>f"],
             glib::clone!(
                 #[weak]
-                search_bar,
-                #[weak]
                 search,
                 move || {
-                    search_bar.set_search_mode(true);
                     search.grab_focus();
                 }
             ),
@@ -309,8 +391,11 @@ impl Library {
         ));
         Self {
             window,
-            header,
-            table_header,
+            sidebar_tools,
+            rates,
+            play,
+            clear,
+            traffic,
             stack,
             list,
             add,
@@ -644,13 +729,14 @@ fn cell_label() -> gtk::Label {
 
 fn table_heading() -> adw::ActionRow {
     let row = adw::ActionRow::builder()
-        .title("Name")
+        .title("Nombre")
         .activatable(false)
         .selectable(false)
         .build();
     row.add_css_class("heading");
+    row.add_css_class("shelter-table-heading");
     let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
-    for (label, width) in ["Status", "Transfer", "Source", "Speed", "Created"]
+    for (label, width) in ["Estado", "Transferencia", "Origen", "Velocidad", "Creado"]
         .into_iter()
         .zip(TABLE_WIDTHS)
     {
@@ -672,6 +758,7 @@ pub struct RowColumns {
     pub progress: gtk::ProgressBar,
     amount: gtk::Label,
     state: gtk::Label,
+    status: gtk::Box,
     state_icon: gtk::Image,
     source: gtk::Label,
     source_kind: gtk::Label,
@@ -681,13 +768,14 @@ pub struct RowColumns {
 }
 
 impl RowColumns {
-    pub fn new(row: &adw::ActionRow, heading: &adw::ActionRow) -> Self {
+    pub fn new(row: &adw::ActionRow) -> Self {
         let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
         let values = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
         let [status_width, transfer_width, source_width, speed_width, date_width] = TABLE_WIDTHS;
 
         let state_cell = column(status_width);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        status.add_css_class("shelter-state");
         let state_icon = gtk::Image::from_icon_name("shelter-waiting-symbolic");
         let state = cell_label();
         state.set_hexpand(true);
@@ -731,11 +819,6 @@ impl RowColumns {
         created.add_css_class("numeric");
         created_cell.append(&created);
         values.append(&created_cell);
-        heading
-            .bind_property("visible", &values, "visible")
-            .sync_create()
-            .build();
-
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         actions.set_width_request(ROW_ACTIONS_WIDTH);
         actions.set_valign(gtk::Align::Center);
@@ -748,6 +831,7 @@ impl RowColumns {
             progress,
             amount,
             state,
+            status,
             state_icon,
             source,
             source_kind,
@@ -785,16 +869,11 @@ impl RowColumns {
     pub fn set_state(&self, state: &str, icon: &str, tone: &str) {
         self.state.set_text(state);
         self.state_icon.set_icon_name(Some(icon));
-        for widget in [
-            self.state.upcast_ref::<gtk::Widget>(),
-            self.state_icon.upcast_ref(),
-        ] {
-            for class in ["success", "warning", "error", "accent", "dim-label"] {
-                if tone == class {
-                    widget.add_css_class(class);
-                } else {
-                    widget.remove_css_class(class);
-                }
+        for class in ["success", "warning", "error", "accent", "dim-label"] {
+            if tone == class {
+                self.status.add_css_class(class);
+            } else {
+                self.status.remove_css_class(class);
             }
         }
     }
