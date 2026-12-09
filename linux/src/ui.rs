@@ -474,6 +474,8 @@ pub struct Detail {
     pub tags: Vec<String>,
     pub file: Option<std::path::PathBuf>,
     pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub completed_at: Option<u64>,
 }
 
 pub struct DetailsPane {
@@ -504,6 +506,8 @@ pub struct DetailsPane {
     tags: gtk::Label,
     activity: adw::PreferencesGroup,
     created: adw::ActionRow,
+    started: adw::ActionRow,
+    completed: adw::ActionRow,
 }
 
 impl DetailsPane {
@@ -612,7 +616,18 @@ impl DetailsPane {
         body.append(&location);
 
         let activity = adw::PreferencesGroup::builder().title("Actividad").build();
-        let created = detail_row(&activity, "Añadido");
+        let [completed, started, created] = [
+            ("Completado", "shelter-completed-symbolic", "success"),
+            ("Iniciado", "media-playback-start-symbolic", "accent"),
+            ("Añadido", "list-add-symbolic", "accent"),
+        ]
+        .map(|(title, icon, tone)| {
+            let row = detail_row(&activity, title);
+            let image = gtk::Image::from_icon_name(icon);
+            image.add_css_class(tone);
+            row.add_prefix(&image);
+            row
+        });
         body.append(&activity);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -650,6 +665,8 @@ impl DetailsPane {
             tags,
             activity,
             created,
+            started,
+            completed,
         }
     }
 
@@ -671,7 +688,11 @@ impl DetailsPane {
         let percent = detail
             .progress
             .map(|fraction| format!("{:.0}%", fraction * 100.0));
-        let created = recorded_date(detail.created_at).and_then(|date| date.format("%x %X").ok());
+        let date_and_time =
+            |timestamp| recorded_date(timestamp).and_then(|date| date.format("%x %X").ok());
+        let created = date_and_time(detail.created_at);
+        let started = detail.started_at.and_then(date_and_time);
+        let completed = detail.completed_at.and_then(date_and_time);
         let folder = detail
             .destination
             .as_deref()
@@ -722,13 +743,16 @@ impl DetailsPane {
             .set_visible(detail.speed.is_some() || detail.eta.is_some());
         self.location
             .set_visible(folder.is_some() || file.is_some());
-        self.activity.set_visible(created.is_some());
+        self.activity
+            .set_visible(created.is_some() || started.is_some() || completed.is_some());
         for (row, value) in [
             (&self.speed, detail.speed.as_deref()),
             (&self.eta, detail.eta.as_deref()),
             (&self.folder, folder.as_deref()),
             (&self.file, file.as_deref()),
             (&self.created, created.as_deref()),
+            (&self.started, started.as_deref()),
+            (&self.completed, completed.as_deref()),
         ] {
             row.set_visible(value.is_some());
             if let Some(text) = value {

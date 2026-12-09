@@ -40,9 +40,10 @@ its header to show or hide the search field, or press Esc to close it. The
 other header button opens the download actions menu. Use the sidebar to
 switch between download states or filter by tag. Details and preferences
 are at the bottom.
-Select a download to open its details on the right, including the original
-link, transfer statistics, saved file, tags, and recorded creation time. The
-details appear over the table in narrow windows. Select several downloads and
+Select a download to open its details on the right. Copy the original link
+or edit tags from the panel. Activity shows the creation, first recorded start,
+and completion times when available. The details appear over the table in
+narrow windows. Select several downloads and
 open Details to inspect them as a group. Right-click a row or press
 **Shift+F10** for its actions. In the download actions menu, **Edit Selected
 Tags** adds or removes tags in a batch. **Manage Tags** renames or removes

@@ -452,6 +452,8 @@ impl Queue {
     fn start(self: &Rc<Self>, entry: &Rc<Entry>) {
         let mut job = entry.job.borrow().clone();
         job.queue_state = direct::QueueState::Interrupted;
+        job.started_at
+            .get_or_insert_with(|| glib::real_time().max(0) as u64);
         if let Err(error) = job.save(&direct::store_path()) {
             self.display(
                 entry,
@@ -591,6 +593,8 @@ impl Queue {
                     recipe: Some(job.recipe()),
                     size: job.progress().map(|(bytes, _)| bytes).or(Some(0)),
                     created_at: job.created_at,
+                    started_at: job.started_at,
+                    completed_at: Some(glib::real_time().max(0) as u64),
                     owned_file: job.completed_file(&path),
                     path: Some(path),
                 };
@@ -991,6 +995,8 @@ impl Queue {
                 tags: self.tags_for_id(Some(job.id())),
                 file: None,
                 created_at: job.created_at,
+                started_at: job.started_at,
+                completed_at: None,
             });
         }
         let item = self.find_history(row)?;
@@ -1038,6 +1044,8 @@ impl Queue {
             tags: self.tags_for_id(item.id.as_deref()),
             message: (outcome != history::Outcome::Completed).then_some(item.status),
             created_at: item.created_at,
+            started_at: item.started_at,
+            completed_at: item.completed_at,
         })
     }
 
