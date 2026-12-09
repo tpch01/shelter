@@ -42,7 +42,7 @@ fn build_ui(app: &adw::Application) {
     content.append(&stack);
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Harbor")
+        .title("Shelter")
         .default_width(900)
         .default_height(600)
         .content(&content)
@@ -108,8 +108,13 @@ enum Update {
 }
 
 fn start_download(url: url::Url, list: &gtk::ListBox) {
+    let name = url
+        .path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(url.as_str());
     let row = adw::ActionRow::builder()
-        .title(url.as_str())
+        .title(name)
         .subtitle("Starting…")
         .build();
     let progress = gtk::ProgressBar::builder()
@@ -127,7 +132,16 @@ fn start_download(url: url::Url, list: &gtk::ListBox) {
         while let Ok(update) = receiver.try_recv() {
             match update {
                 Update::Progress(bytes, total) => {
-                    row.set_subtitle(&format!("{:.1} MB", bytes as f64 / 1_000_000.0));
+                    let downloaded = bytes as f64 / 1_000_000.0;
+                    let status = match total {
+                        Some(total) => format!(
+                            "Downloading · {:.1} of {:.1} MB",
+                            downloaded,
+                            total as f64 / 1_000_000.0
+                        ),
+                        None => format!("Downloading · {downloaded:.1} MB"),
+                    };
+                    row.set_subtitle(&status);
                     if let Some(total) = total.filter(|total| *total > 0) {
                         progress.set_fraction((bytes as f64 / total as f64).min(1.0));
                     } else {
