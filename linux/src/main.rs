@@ -159,7 +159,7 @@ fn download(
         .and_then(|mut parts| parts.next_back())
         .filter(|name| !name.is_empty() && *name != "." && *name != "..")
         .ok_or("The URL must end in a filename")?;
-    let directory = glib::user_special_dir(glib::UserDirectory::Download)
+    let directory = glib::user_special_dir(glib::UserDirectory::Downloads)
         .ok_or("Downloads folder is unavailable")?;
     let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
