@@ -36,6 +36,24 @@ fn build_ui(app: &adw::Application) {
         .build();
     stack.add_named(&scroll, Some("downloads"));
     stack.set_visible_child_name("empty");
+    match history::HistoryStore::new(history::default_path()).load() {
+        Ok(entries) => {
+            if !entries.is_empty() {
+                stack.set_visible_child_name("downloads");
+            }
+            for entry in entries {
+                list.append(
+                    &adw::ActionRow::builder()
+                        .title(entry.name)
+                        .subtitle(entry.status)
+                        .build(),
+                );
+            }
+        }
+        Err(error) => {
+            empty.set_description(Some(&format!("Could not read download history: {error}")))
+        }
+    }
 
     let add = gtk::Button::builder()
         .icon_name("list-add-symbolic")
@@ -266,18 +284,34 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
                         }
                         Err(error) => row.set_subtitle(&format!("Failed: {error}")),
                     }
+                    record_history(&row);
                     return glib::ControlFlow::Break;
                 }
                 Update::Cancelled => {
                     cancel.set_visible(false);
                     pause.set_visible(false);
                     row.set_subtitle("Cancelled · a partial file may have been retained");
+                    record_history(&row);
                     return glib::ControlFlow::Break;
                 }
             }
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn record_history(row: &adw::ActionRow) {
+    let status = row
+        .subtitle()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let entry = history::HistoryEntry {
+        name: row.title().to_string(),
+        status: status.clone(),
+    };
+    if let Err(error) = history::HistoryStore::new(history::default_path()).append(entry) {
+        row.set_subtitle(&format!("{status} · Could not save history: {error}"));
+    }
 }
 
 fn download(
