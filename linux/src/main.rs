@@ -41,12 +41,16 @@ fn build_ui(app: &adw::Application) {
         .build();
     stack.add_named(&scroll, Some("downloads"));
     stack.set_visible_child_name("empty");
+    let mut completed_ids = std::collections::HashSet::new();
     match history::HistoryStore::new(history::default_path()).load() {
         Ok(entries) => {
             if !entries.is_empty() {
                 stack.set_visible_child_name("downloads");
             }
             for entry in entries {
+                if let Some(id) = &entry.id {
+                    completed_ids.insert(id.clone());
+                }
                 let row = adw::ActionRow::builder()
                     .use_markup(false)
                     .title(&entry.name)
@@ -176,13 +180,28 @@ fn build_ui(app: &adw::Application) {
             for job in jobs {
                 match job {
                     Ok(job) => {
+                        if completed_ids.contains(job.id()) {
+                            if let Err(error) = job.forget(&direct::store_path()) {
+                                report_error(
+                                    window.upcast_ref(),
+                                    "Could not finish saving download history",
+                                    &error.to_string(),
+                                );
+                            }
+                            continue;
+                        }
+                        let status = job.failure.as_ref().map_or_else(
+                            || "Interrupted · ready to resume".into(),
+                            direct::Failure::status,
+                        );
+                        let conflict = job.failure.as_ref().is_some_and(|failure| failure.conflict);
                         let row = adw::ActionRow::builder()
                             .use_markup(false)
                             .title(job.name())
-                            .subtitle("Interrupted · ready to resume")
+                            .subtitle(status)
                             .build();
                         row.set_widget_name("shelter-retry");
-                        add_retry_button(&row, &list, job, false);
+                        add_retry_button(&row, &list, job, conflict);
                         list.append(&row);
                         stack.set_visible_child_name("downloads");
                     }
@@ -375,13 +394,7 @@ fn build_ui(app: &adw::Application) {
 enum Update {
     Name(String),
     Progress(u64, Option<u64>),
-    Finished(Box<direct::Job>, Result<PathBuf, AttemptError>),
-}
-
-struct AttemptError {
-    message: String,
-    conflict: bool,
-    cancelled: bool,
+    Finished(Box<direct::Job>, Result<PathBuf, direct::Failure>),
 }
 
 fn select_mediafire_files(
@@ -619,10 +632,8 @@ fn start_download(
             keep_both,
             &controls,
         )
-        .map_err(|error| AttemptError {
-            message: direct::error_message(error.as_ref()),
-            conflict: error.is::<direct::Conflict>(),
-            cancelled: worker_cancelled.load(Ordering::Relaxed),
+        .map_err(|error| {
+            direct::Failure::new(error.as_ref(), worker_cancelled.load(Ordering::Relaxed))
         });
         let _ = sender.send(Update::Finished(Box::new(job), result));
     });
@@ -682,19 +693,7 @@ fn start_download(
                             }
                         }
                         Err(error) => {
-                            let status = if error.cancelled {
-                                "Cancelled"
-                            } else {
-                                "Failed:"
-                            };
-                            row.set_subtitle(&format!(
-                                "{status} {}",
-                                if error.cancelled {
-                                    "· use Retry to try again"
-                                } else {
-                                    &error.message
-                                }
-                            ));
+                            row.set_subtitle(&error.status());
                             row.set_widget_name("shelter-retry");
                             add_retry_button(&row, &list, *job, error.conflict);
                         }

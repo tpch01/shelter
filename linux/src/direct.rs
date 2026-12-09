@@ -31,6 +31,32 @@ pub struct Job {
     pub parallel: bool,
     transfer: Option<Transfer>,
     publication: Option<Publication>,
+    pub failure: Option<Failure>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Failure {
+    message: String,
+    pub conflict: bool,
+    cancelled: bool,
+}
+
+impl Failure {
+    pub fn new(error: &(dyn Error + 'static), cancelled: bool) -> Self {
+        Self {
+            message: error_message(error),
+            conflict: error.is::<Conflict>(),
+            cancelled,
+        }
+    }
+
+    pub fn status(&self) -> String {
+        if self.cancelled {
+            "Cancelled · use Retry to try again".into()
+        } else {
+            format!("Failed: {}", self.message)
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,6 +101,7 @@ impl Job {
             parallel,
             transfer: None,
             publication: None,
+            failure: None,
         }
     }
 
@@ -239,6 +266,28 @@ pub fn download(
 ) -> Result<PathBuf> {
     let _lock = job.lock(store)?;
     *job = Job::load(&job.record(store))?;
+    if job.failure.take().is_some() {
+        job.save(store)?;
+    }
+    let result = run_attempts(job, store, headers, keep_both, controls);
+    if let Err(error) = &result {
+        job.failure = Some(Failure::new(
+            error.as_ref(),
+            controls.cancelled.load(Ordering::Relaxed),
+        ));
+        // The preceding checkpoint remains valid if status metadata cannot be saved.
+        let _ = job.save(store);
+    }
+    result
+}
+
+fn run_attempts(
+    job: &mut Job,
+    store: &Path,
+    headers: &HeaderMap,
+    keep_both: bool,
+    controls: &Controls<'_>,
+) -> Result<PathBuf> {
     let mut retries = 0;
     loop {
         let result = download_attempt(job, store, headers, keep_both, controls);

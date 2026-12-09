@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -62,8 +63,16 @@ impl HistoryStore {
         fs::create_dir_all(parent)?;
         let temporary = self.path.with_extension("json.tmp");
         let data = serde_json::to_vec(entries).map_err(io::Error::other)?;
-        fs::write(&temporary, data)?;
-        fs::rename(temporary, &self.path)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        fs::rename(temporary, &self.path)?;
+        fs::File::open(parent)?.sync_all()
     }
 }
 
