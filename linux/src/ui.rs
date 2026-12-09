@@ -120,10 +120,10 @@ impl Library {
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
         let toggle_sidebar = gtk::ToggleButton::builder()
             .icon_name("shelter-sidebar-symbolic")
-            .tooltip_text("Mostrar barra lateral")
+            .tooltip_text("Ocultar barra lateral")
             .css_classes(["flat"])
             .build();
-        accessible_label(&toggle_sidebar, "Mostrar barra lateral");
+        accessible_label(&toggle_sidebar, "Ocultar barra lateral");
         let title = gtk::Label::builder()
             .label("Todas las descargas")
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -237,9 +237,6 @@ impl Library {
             .content(&stack)
             .min_sidebar_width(194.0)
             .max_sidebar_width(225.0)
-            .collapsed(true)
-            .enable_show_gesture(false)
-            .show_sidebar(false)
             .build();
         toolbar.set_content(Some(&split));
         split.connect_show_sidebar_notify(glib::clone!(
@@ -255,8 +252,8 @@ impl Library {
                 accessible_label(&toggle_sidebar, label);
             }
         ));
-        toggle_sidebar
-            .bind_property("active", &split, "show-sidebar")
+        split
+            .bind_property("show-sidebar", &toggle_sidebar, "active")
             .bidirectional()
             .sync_create()
             .build();
@@ -275,6 +272,7 @@ impl Library {
             850.0,
             adw::LengthUnit::Sp,
         ));
+        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&narrow_controls, "visible", Some(&true.to_value()));
         narrow.connect_apply(glib::clone!(
             #[weak]
@@ -344,7 +342,9 @@ impl Library {
                     selected.set(*filter);
                     title.set_text(name);
                     list.invalidate_filter();
-                    split.set_show_sidebar(false);
+                    if split.is_collapsed() {
+                        split.set_show_sidebar(false);
+                    }
                 }
             }
         ));

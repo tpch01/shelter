@@ -35,10 +35,10 @@ The table below the header shows the name, status, transfer progress, source,
 speed, and creation date. It scrolls horizontally when the window is narrow.
 Dates are shown when they were recorded.
 
-Open the sidebar with the header button to switch between download states
-and filter by tag. The sidebar opens over the table and closes when you
-choose a view. Open
-**Download Details** to view the original link and live transfer statistics.
+The sidebar is visible by default in wide windows. Use the header button to
+toggle it and the sidebar to switch between download states or filter by tag.
+In narrow windows it opens over the table and closes when you choose a view.
+Open **Download Details** to view the original link and live transfer statistics.
 Select several rows to inspect them as a group. Right-click a row or press
 **Shift+F10** for its actions. In the download actions menu, **Edit Selected
 Tags** adds or removes tags in a batch. **Manage Tags** renames or removes
