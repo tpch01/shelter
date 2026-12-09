@@ -44,8 +44,11 @@ fn build_ui(app: &adw::Application) {
             for entry in entries {
                 let row = adw::ActionRow::builder()
                     .title(entry.name)
-                    .subtitle(entry.status)
+                    .subtitle(&entry.status)
                     .build();
+                if let Some(path) = entry.status.strip_prefix("Saved to ") {
+                    add_open_button(&row, PathBuf::from(path));
+                }
                 row.set_widget_name("shelter-history");
                 list.append(&row);
             }
@@ -358,6 +361,7 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
                         Ok(path) => {
                             progress.set_fraction(1.0);
                             row.set_subtitle(&format!("Saved to {path}"));
+                            add_open_button(&row, PathBuf::from(path));
                         }
                         Err(error) => row.set_subtitle(&format!("Failed: {error}")),
                     }
@@ -403,6 +407,28 @@ fn record_history(row: &adw::ActionRow) {
     if let Err(error) = history::HistoryStore::new(history::default_path()).append(entry) {
         row.set_subtitle(&format!("{status} · Could not save history: {error}"));
     }
+}
+
+fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
+    let button = gtk::Button::builder()
+        .icon_name("document-open-symbolic")
+        .tooltip_text("Open downloaded file")
+        .valign(gtk::Align::Center)
+        .build();
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        move |_| {
+            let file = gtk::gio::File::for_path(&path);
+            if let Err(error) = gtk::gio::AppInfo::launch_default_for_uri(
+                &file.uri(),
+                None::<&gtk::gio::AppLaunchContext>,
+            ) {
+                row.set_subtitle(&format!("Could not open file: {error}"));
+            }
+        }
+    ));
+    row.add_suffix(&button);
 }
 
 fn download(
