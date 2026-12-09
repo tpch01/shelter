@@ -1,4 +1,5 @@
 use adw::prelude::*;
+mod history;
 use gtk::glib;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -7,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const APP_ID: &str = "co.hapy.Harbor.Linux";
 
@@ -35,6 +36,28 @@ fn build_ui(app: &adw::Application) {
         .build();
     stack.add_named(&scroll, Some("downloads"));
     stack.set_visible_child_name("empty");
+    match history::HistoryStore::new(history::default_path()).load() {
+        Ok(entries) => {
+            if !entries.is_empty() {
+                stack.set_visible_child_name("downloads");
+            }
+            for entry in entries {
+                let row = adw::ActionRow::builder()
+                    .title(&entry.name)
+                    .subtitle(&entry.status)
+                    .build();
+                if let Some(path) = entry.status.strip_prefix("Saved to ") {
+                    add_open_button(&row, PathBuf::from(path));
+                }
+                row.set_widget_name("shelter-history");
+                add_remove_button(&row, entry);
+                list.append(&row);
+            }
+        }
+        Err(error) => {
+            empty.set_description(Some(&format!("Could not read download history: {error}")))
+        }
+    }
 
     let add = gtk::Button::builder()
         .icon_name("list-add-symbolic")
@@ -42,8 +65,58 @@ fn build_ui(app: &adw::Application) {
         .build();
     let header = adw::HeaderBar::new();
     header.pack_start(&add);
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search downloads")
+        .hexpand(true)
+        .build();
+    search.set_margin_start(12);
+    search.set_margin_end(12);
+    search.set_margin_top(12);
+    search.set_margin_bottom(12);
+    let search_filter = search.clone();
+    let filters = gtk::DropDown::from_strings(&[
+        "All downloads",
+        "Active",
+        "Completed",
+        "Failed or cancelled",
+    ]);
+    filters.set_tooltip_text(Some("Filter downloads by status"));
+    filters.set_margin_start(12);
+    filters.set_margin_end(12);
+    filters.set_margin_bottom(12);
+    let selected_filter = filters.clone();
+    list.set_filter_func(move |row| {
+        let query = search_filter.text().to_lowercase();
+        row.downcast_ref::<adw::ActionRow>().is_some_and(|item| {
+            let status = item
+                .subtitle()
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            let matches_status = match selected_filter.selected() {
+                1 => item.widget_name() != "shelter-history",
+                2 => status.starts_with("Saved to "),
+                3 => status.starts_with("Failed:") || status.starts_with("Cancelled"),
+                _ => true,
+            };
+            matches_status && item.title().to_lowercase().contains(&query)
+        })
+    });
+    filters.connect_selected_notify(glib::clone!(
+        #[weak]
+        list,
+        move |_| list.invalidate_filter()
+    ));
+    search.connect_search_changed(glib::clone!(
+        #[weak]
+        list,
+        move |_| {
+            list.invalidate_filter();
+        }
+    ));
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&header);
+    content.append(&search);
+    content.append(&filters);
     content.append(&stack);
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -52,6 +125,81 @@ fn build_ui(app: &adw::Application) {
         .default_height(600)
         .content(&content)
         .build();
+    list.connect_row_activated(glib::clone!(
+        #[weak]
+        window,
+        move |_, row| {
+            if let Some(item) = row.downcast_ref::<adw::ActionRow>() {
+                let dialog = gtk::Dialog::builder()
+                    .title("Download Details")
+                    .transient_for(&window)
+                    .modal(true)
+                    .default_width(480)
+                    .build();
+                dialog.add_button("Close", gtk::ResponseType::Close);
+                let details = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                details.set_margin_top(18);
+                details.set_margin_bottom(18);
+                details.set_margin_start(18);
+                details.set_margin_end(18);
+                let name = gtk::Label::new(Some(&item.title()));
+                name.set_xalign(0.0);
+                name.set_wrap(true);
+                name.set_selectable(true);
+                name.add_css_class("heading");
+                let status = gtk::Label::new(item.subtitle().as_deref());
+                status.set_xalign(0.0);
+                status.set_wrap(true);
+                status.set_selectable(true);
+                details.append(&name);
+                details.append(&status);
+                dialog.content_area().append(&details);
+                dialog.connect_response(|dialog, _| dialog.close());
+                dialog.present();
+            }
+        }
+    ));
+    let clear = gtk::Button::builder()
+        .icon_name("edit-clear-all-symbolic")
+        .tooltip_text("Clear download history")
+        .build();
+    header.pack_end(&clear);
+    clear.connect_clicked(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        list,
+        #[weak]
+        stack,
+        move |_| {
+            match history::HistoryStore::new(history::default_path()).clear() {
+                Ok(()) => {
+                    let mut child = list.first_child();
+                    while let Some(row) = child {
+                        child = row.next_sibling();
+                        if row.widget_name() == "shelter-history" {
+                            list.remove(&row);
+                        }
+                    }
+                    if list.first_child().is_none() {
+                        stack.set_visible_child_name("empty");
+                    }
+                }
+                Err(error) => {
+                    let dialog = gtk::MessageDialog::builder()
+                        .transient_for(&window)
+                        .modal(true)
+                        .message_type(gtk::MessageType::Error)
+                        .buttons(gtk::ButtonsType::Close)
+                        .text("Could not clear download history")
+                        .secondary_text(error.to_string())
+                        .build();
+                    dialog.connect_response(|dialog, _| dialog.close());
+                    dialog.present();
+                }
+            }
+        }
+    ));
 
     add.connect_clicked(glib::clone!(
         #[weak]
@@ -77,6 +225,14 @@ fn build_ui(app: &adw::Application) {
             entry.set_margin_start(18);
             entry.set_margin_end(18);
             dialog.content_area().append(&entry);
+            let validation = gtk::Label::new(None);
+            validation.add_css_class("error");
+            validation.set_margin_start(18);
+            validation.set_margin_end(18);
+            validation.set_margin_bottom(12);
+            validation.set_xalign(0.0);
+            validation.set_wrap(true);
+            dialog.content_area().append(&validation);
             dialog.set_default_response(gtk::ResponseType::Accept);
             dialog.connect_response(glib::clone!(
                 #[weak]
@@ -125,7 +281,7 @@ fn build_ui(app: &adw::Application) {
                             }
                             _ => {
                                 entry.add_css_class("error");
-                                entry.set_tooltip_text(Some("Enter a valid HTTP or HTTPS URL"));
+                                validation.set_text("Enter a valid HTTP or HTTPS URL.");
                                 return;
                             }
                         }
@@ -167,19 +323,25 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         .valign(gtk::Align::Center)
         .build();
     let pause_state = paused.clone();
-    pause.connect_clicked(move |button| {
-        let (lock, wake) = &*pause_state;
-        let mut is_paused = lock.lock().unwrap();
-        *is_paused = !*is_paused;
-        if *is_paused {
-            button.set_icon_name("media-playback-start-symbolic");
-            button.set_tooltip_text(Some("Resume download"));
-        } else {
-            button.set_icon_name("media-playback-pause-symbolic");
-            button.set_tooltip_text(Some("Pause download"));
-            wake.notify_one();
+    pause.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        move |button| {
+            let (lock, wake) = &*pause_state;
+            let mut is_paused = lock.lock().unwrap();
+            *is_paused = !*is_paused;
+            if *is_paused {
+                button.set_icon_name("media-playback-start-symbolic");
+                button.set_tooltip_text(Some("Resume download"));
+                row.set_subtitle("Paused");
+            } else {
+                button.set_icon_name("media-playback-pause-symbolic");
+                button.set_tooltip_text(Some("Pause download"));
+                row.set_subtitle("Resuming…");
+                wake.notify_one();
+            }
         }
-    });
+    ));
     row.add_suffix(&pause);
     let cancel = gtk::Button::builder()
         .icon_name("process-stop-symbolic")
@@ -188,20 +350,32 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         .build();
     row.add_suffix(&cancel);
     list.append(&row);
+    let filter_list = list.downgrade();
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = cancelled.clone();
     let cancel_pause = paused.clone();
-    cancel.connect_clicked(move |button| {
-        let _guard = cancel_pause.0.lock().unwrap();
-        cancel_flag.store(true, Ordering::Relaxed);
-        cancel_pause.1.notify_one();
-        button.set_sensitive(false);
-    });
+    cancel.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        #[weak]
+        pause,
+        move |button| {
+            let _guard = cancel_pause.0.lock().unwrap();
+            cancel_flag.store(true, Ordering::Relaxed);
+            cancel_pause.1.notify_one();
+            button.set_sensitive(false);
+            pause.set_sensitive(false);
+            row.set_subtitle("Cancelling…");
+        }
+    ));
     let (sender, receiver) = mpsc::channel();
+    let started = Instant::now();
+    let worker_paused = paused.clone();
+    let worker_cancelled = cancelled.clone();
     std::thread::spawn(move || {
-        let result = download(&url, directory, &sender, &cancelled, &paused)
+        let result = download(&url, directory, &sender, &worker_cancelled, &worker_paused)
             .map_err(|error| error.to_string());
-        let update = if cancelled.load(Ordering::Relaxed) && result.is_err() {
+        let update = if worker_cancelled.load(Ordering::Relaxed) && result.is_err() {
             Update::Cancelled
         } else {
             Update::Finished(result)
@@ -212,14 +386,28 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         while let Ok(update) = receiver.try_recv() {
             match update {
                 Update::Progress(bytes, total) => {
+                    if cancelled.load(Ordering::Relaxed) || *paused.0.lock().unwrap() {
+                        continue;
+                    }
                     let downloaded = bytes as f64 / 1_000_000.0;
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    let speed = downloaded / elapsed;
                     let status = match total {
-                        Some(total) => format!(
-                            "Downloading · {:.1} of {:.1} MB",
-                            downloaded,
-                            total as f64 / 1_000_000.0
-                        ),
-                        None => format!("Downloading · {downloaded:.1} MB"),
+                        Some(total) => {
+                            let remaining = estimate_remaining(bytes, total, elapsed)
+                                .map(|seconds| format!(" · ~{}s remaining", seconds))
+                                .unwrap_or_default();
+                            format!(
+                                "Downloading · {:.1} of {:.1} MB · {:.1} MB/s average{}",
+                                downloaded,
+                                total as f64 / 1_000_000.0,
+                                speed,
+                                remaining
+                            )
+                        }
+                        None => {
+                            format!("Downloading · {downloaded:.1} MB · {speed:.1} MB/s average")
+                        }
                     };
                     row.set_subtitle(&status);
                     if let Some(total) = total.filter(|total| *total > 0) {
@@ -235,21 +423,98 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
                         Ok(path) => {
                             progress.set_fraction(1.0);
                             row.set_subtitle(&format!("Saved to {path}"));
+                            add_open_button(&row, PathBuf::from(path));
                         }
                         Err(error) => row.set_subtitle(&format!("Failed: {error}")),
+                    }
+                    record_history(&row);
+                    if let Some(list) = filter_list.upgrade() {
+                        list.invalidate_filter();
                     }
                     return glib::ControlFlow::Break;
                 }
                 Update::Cancelled => {
                     cancel.set_visible(false);
                     pause.set_visible(false);
-                    row.set_subtitle("Cancelled · partial file retained");
+                    row.set_subtitle("Cancelled · a partial file may have been retained");
+                    record_history(&row);
+                    if let Some(list) = filter_list.upgrade() {
+                        list.invalidate_filter();
+                    }
                     return glib::ControlFlow::Break;
                 }
             }
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
+    if bytes == 0 || bytes >= total || !elapsed.is_finite() || elapsed <= 0.0 {
+        return None;
+    }
+    Some((((total - bytes) as f64 * elapsed) / bytes as f64).ceil() as u64)
+}
+
+fn record_history(row: &adw::ActionRow) {
+    row.set_widget_name("shelter-history");
+    let status = row
+        .subtitle()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let entry = history::HistoryEntry {
+        name: row.title().to_string(),
+        status: status.clone(),
+    };
+    match history::HistoryStore::new(history::default_path()).append(entry.clone()) {
+        Ok(()) => add_remove_button(row, entry),
+        Err(error) => row.set_subtitle(&format!("{status} · Could not save history: {error}")),
+    }
+}
+
+fn add_remove_button(row: &adw::ActionRow, entry: history::HistoryEntry) {
+    let button = gtk::Button::builder()
+        .icon_name("user-trash-symbolic")
+        .tooltip_text("Remove from history (keeps the file)")
+        .valign(gtk::Align::Center)
+        .build();
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        move |_| {
+            match history::HistoryStore::new(history::default_path()).remove(&entry) {
+                Ok(()) => {
+                    if let Some(list) = row.parent().and_downcast::<gtk::ListBox>() {
+                        list.remove(&row);
+                    }
+                }
+                Err(error) => row.set_subtitle(&format!("Could not remove history entry: {error}")),
+            }
+        }
+    ));
+    row.add_suffix(&button);
+}
+
+fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
+    let button = gtk::Button::builder()
+        .icon_name("document-open-symbolic")
+        .tooltip_text("Open downloaded file")
+        .valign(gtk::Align::Center)
+        .build();
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        row,
+        move |_| {
+            let file = gtk::gio::File::for_path(&path);
+            if let Err(error) = gtk::gio::AppInfo::launch_default_for_uri(
+                &file.uri(),
+                None::<&gtk::gio::AppLaunchContext>,
+            ) {
+                row.set_subtitle(&format!("Could not open file: {error}"));
+            }
+        }
+    ));
+    row.add_suffix(&button);
 }
 
 fn download(
@@ -266,7 +531,13 @@ fn download(
         .ok_or("The URL must end in a filename")?;
     let path = directory.join(name);
     let mut response = reqwest::blocking::get(url.clone())?.error_for_status()?;
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err("Unexpected partial response for a new download".into());
+    }
     let total = response.content_length();
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Download cancelled".into());
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -291,5 +562,172 @@ fn download(
         bytes += count as u64;
         let _ = sender.send(Update::Progress(bytes, total));
     }
+    if let Some(expected) = total {
+        if bytes != expected {
+            return Err(
+                format!("Incomplete download: received {bytes} of {expected} bytes").into(),
+            );
+        }
+    }
     Ok(path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn estimates_remaining_time_when_progress_is_known() {
+        assert_eq!(estimate_remaining(25, 100, 10.0), Some(30));
+        assert_eq!(estimate_remaining(0, 100, 10.0), None);
+        assert_eq!(estimate_remaining(100, 100, 10.0), None);
+        assert_eq!(estimate_remaining(10, 100, 0.0), None);
+    }
+
+    fn run_download(
+        response: &'static [u8],
+        existing: Option<&[u8]>,
+    ) -> (Result<String, String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            stream.write_all(response).unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("file.txt");
+        if let Some(contents) = existing {
+            std::fs::write(&path, contents).unwrap();
+        }
+        let (sender, _) = mpsc::channel();
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let result = download(
+            &url,
+            directory.clone(),
+            &sender,
+            &AtomicBool::new(false),
+            &(Mutex::new(false), Condvar::new()),
+        )
+        .map_err(|error| error.to_string());
+        server.join().unwrap();
+        let contents = std::fs::read(&path).unwrap_or_default();
+        std::fs::remove_dir_all(directory).unwrap();
+        (result, contents)
+    }
+
+    #[test]
+    fn downloads_complete_response() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            None,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(contents, b"hello");
+    }
+
+    #[test]
+    fn rejects_truncated_response() {
+        let (result, _) = run_download(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello",
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_unrequested_partial_response() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nConnection: close\r\n\r\nworld",
+            None,
+        );
+        assert!(result.is_err());
+        assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn rejects_http_errors() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        );
+        assert!(result.is_err());
+        assert!(contents.is_empty());
+    }
+
+    #[test]
+    fn does_not_overwrite_existing_file() {
+        let (result, contents) = run_download(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            Some(b"original"),
+        );
+        assert!(result.is_err());
+        assert_eq!(contents, b"original");
+    }
+
+    #[test]
+    fn cancelling_a_paused_download_unblocks_the_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("file.txt");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new((Mutex::new(true), Condvar::new()));
+        let worker_cancelled = cancelled.clone();
+        let worker_paused = paused.clone();
+        let worker_directory = directory.clone();
+        let (updates, _) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+            let outcome = download(
+                &url,
+                worker_directory,
+                &updates,
+                &worker_cancelled,
+                &worker_paused,
+            );
+            done.send(outcome.is_err()).unwrap();
+        });
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(path.exists(), "download did not start");
+        {
+            let _guard = paused.0.lock().unwrap();
+            cancelled.store(true, Ordering::Relaxed);
+            paused.1.notify_one();
+        }
+        assert!(result.recv_timeout(Duration::from_secs(3)).unwrap());
+        worker.join().unwrap();
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
