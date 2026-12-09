@@ -579,6 +579,7 @@ fn download(
     }
     let partial = directory.join(format!(".{name}.shelter-part"));
     let total = response.content_length();
+    let resolved_url = response.url().clone();
     let validator = response
         .headers()
         .get(reqwest::header::ETAG)
@@ -620,9 +621,10 @@ fn download(
                 let mut resume_headers = headers.clone();
                 resume_headers.insert(reqwest::header::RANGE, format!("bytes={bytes}-").parse()?);
                 resume_headers.insert(reqwest::header::IF_RANGE, etag.clone());
-                let resumed = request_with_retry(url, &resume_headers, cancelled)?;
+                let resumed = request_with_retry(&resolved_url, &resume_headers, cancelled)?;
                 let expected_range = format!("bytes {bytes}-{}/{expected}", expected - 1);
-                if resumed.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                if resumed.url() != &resolved_url
+                    || resumed.status() != reqwest::StatusCode::PARTIAL_CONTENT
                     || resumed
                         .headers()
                         .get(reqwest::header::CONTENT_RANGE)
@@ -926,6 +928,47 @@ mod tests {
         assert_eq!(
             std::fs::read(directory.join("file.txt")).unwrap(),
             b"helloworld"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn refuses_resumption_when_resource_validator_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response in [
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"old\"\r\nConnection: close\r\n\r\nhello".as_slice(),
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"new\"\r\nConnection: close\r\n\r\nworld".as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).unwrap();
+                stream.write_all(response).unwrap();
+            }
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let (sender, _) = mpsc::channel();
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let result = download(
+            &url,
+            directory.clone(),
+            &reqwest::header::HeaderMap::new(),
+            &sender,
+            &AtomicBool::new(false),
+            &(Mutex::new(false), Condvar::new()),
+        );
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert!(!directory.join("file.txt").exists());
+        assert_eq!(
+            std::fs::read(directory.join(".file.txt.shelter-part")).unwrap(),
+            b"hello"
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
