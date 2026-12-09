@@ -35,3 +35,16 @@
 .shelter-details-pane:dir(rtl) {
   border-right: 1px solid @borders;
 }
+
+.shelter-details-pane progressbar trough,
+.shelter-details-pane progressbar progress {
+  min-height: 7px;
+}
+
+.shelter-details-pane progressbar.success progress {
+  background-color: @success_bg_color;
+}
+
+.shelter-details-pane progressbar.warning progress {
+  background-color: @warning_bg_color;
+}

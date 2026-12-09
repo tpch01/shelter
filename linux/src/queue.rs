@@ -973,10 +973,13 @@ impl Queue {
                     Some(_) => "MediaFire",
                     None => "Descarga directa",
                 },
-                amount: metrics.map(Metrics::amount),
+                amount: Some(
+                    metrics.map_or_else(|| glib::format_size(0).to_string(), Metrics::amount),
+                ),
                 progress,
+                indeterminate: status == Status::Active && progress.is_none(),
                 speed: metrics
-                    .filter(|_| status == Status::Active)
+                    .filter(|metrics| status == Status::Active && metrics.speed.is_some())
                     .map(Metrics::speed_text),
                 eta: metrics
                     .filter(|_| status == Status::Active)
@@ -1029,6 +1032,7 @@ impl Queue {
             file,
             amount: item.size.map(|bytes| glib::format_size(bytes).to_string()),
             progress: (outcome == history::Outcome::Completed).then_some(1.0),
+            indeterminate: false,
             speed: None,
             eta: None,
             tags: self.tags_for_id(item.id.as_deref()),
@@ -1083,6 +1087,25 @@ impl Queue {
                 }
             }
         ));
+        self.details.copy_source.connect_clicked(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |_| {
+                if let Some(row) = queue.single_selected() {
+                    queue.file_action(&row, FileAction::Copy);
+                    queue.details.source_copied();
+                }
+            }
+        ));
+        self.details.edit_tags.connect_clicked(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |_| {
+                if let Some(row) = queue.single_selected() {
+                    queue.edit_tags(vec![row]);
+                }
+            }
+        ));
     }
 
     fn single_selected(&self) -> Option<adw::ActionRow> {
@@ -1104,13 +1127,17 @@ impl Queue {
             return;
         };
         let primary = if detail.file.is_some() {
-            Some("Abrir")
+            Some(("Abrir", "document-open-symbolic"))
         } else {
             self.find_transfer(&row)
                 .and_then(|entry| match entry.status.get() {
-                    Status::Waiting | Status::Active => Some("Pausar"),
-                    Status::Paused => Some("Reanudar"),
-                    Status::Failed | Status::Cancelled => Some("Reintentar"),
+                    Status::Waiting | Status::Active => {
+                        Some(("Pausar", "media-playback-pause-symbolic"))
+                    }
+                    Status::Paused => Some(("Reanudar", "media-playback-start-symbolic")),
+                    Status::Failed | Status::Cancelled => {
+                        Some(("Reintentar", "view-refresh-symbolic"))
+                    }
                     Status::Pausing | Status::Cancelling => None,
                 })
         };
