@@ -533,7 +533,11 @@ fn download(
         .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|value| value.to_str().ok());
     let name = download_name(response.url(), disposition)?;
-    let path = directory.join(name);
+    let path = directory.join(&name);
+    if path.exists() {
+        return Err("A file with this name already exists".into());
+    }
+    let partial = directory.join(format!(".{name}.shelter-part"));
     let total = response.content_length();
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
@@ -541,7 +545,7 @@ fn download(
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)?;
+        .open(&partial)?;
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0;
     loop {
@@ -569,6 +573,10 @@ fn download(
             );
         }
     }
+    file.sync_all()?;
+    drop(file);
+    std::fs::hard_link(&partial, &path)?;
+    std::fs::remove_file(&partial)?;
     Ok(path.display().to_string())
 }
 
@@ -794,7 +802,7 @@ mod tests {
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("file.txt");
+        let path = directory.join(".file.txt.shelter-part");
         let cancelled = Arc::new(AtomicBool::new(false));
         let paused = Arc::new((Mutex::new(true), Condvar::new()));
         let worker_cancelled = cancelled.clone();
