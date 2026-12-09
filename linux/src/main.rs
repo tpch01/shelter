@@ -225,6 +225,18 @@ fn build_ui(app: &adw::Application) {
             entry.set_margin_start(18);
             entry.set_margin_end(18);
             dialog.content_area().append(&entry);
+            let headers = gtk::TextView::builder()
+                .height_request(80)
+                .monospace(true)
+                .build();
+            let headers_section = gtk::Expander::builder()
+                .label("Request headers (optional)")
+                .child(&headers)
+                .build();
+            headers_section.set_margin_start(18);
+            headers_section.set_margin_end(18);
+            headers_section.set_margin_bottom(12);
+            dialog.content_area().append(&headers_section);
             let validation = gtk::Label::new(None);
             validation.add_css_class("error");
             validation.set_margin_start(18);
@@ -246,6 +258,16 @@ fn build_ui(app: &adw::Application) {
                         let text = entry.text().to_string();
                         match url::Url::parse(&text) {
                             Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                                let buffer = headers.buffer();
+                                let text =
+                                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                                let parsed_headers = match parse_request_headers(&text) {
+                                    Ok(headers) => headers,
+                                    Err(error) => {
+                                        validation.set_text(&error);
+                                        return;
+                                    }
+                                };
                                 let chooser = gtk::FileChooserNative::new(
                                     Some("Choose Download Folder"),
                                     Some(&window),
@@ -270,7 +292,12 @@ fn build_ui(app: &adw::Application) {
                                             if let Some(folder) =
                                                 chooser.file().and_then(|file| file.path())
                                             {
-                                                start_download(url.clone(), folder, &list);
+                                                start_download(
+                                                    url.clone(),
+                                                    folder,
+                                                    parsed_headers.clone(),
+                                                    &list,
+                                                );
                                                 stack.set_visible_child_name("downloads");
                                             }
                                         }
@@ -301,7 +328,12 @@ enum Update {
     Cancelled,
 }
 
-fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
+fn start_download(
+    url: url::Url,
+    directory: PathBuf,
+    headers: reqwest::header::HeaderMap,
+    list: &gtk::ListBox,
+) {
     let name = url
         .path_segments()
         .and_then(|mut parts| parts.next_back())
@@ -373,8 +405,15 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
     let worker_paused = paused.clone();
     let worker_cancelled = cancelled.clone();
     std::thread::spawn(move || {
-        let result = download(&url, directory, &sender, &worker_cancelled, &worker_paused)
-            .map_err(|error| error.to_string());
+        let result = download(
+            &url,
+            directory,
+            &headers,
+            &sender,
+            &worker_cancelled,
+            &worker_paused,
+        )
+        .map_err(|error| error.to_string());
         let update = if worker_cancelled.load(Ordering::Relaxed) && result.is_err() {
             Update::Cancelled
         } else {
@@ -520,11 +559,12 @@ fn add_open_button(row: &adw::ActionRow, path: PathBuf) {
 fn download(
     url: &url::Url,
     directory: PathBuf,
+    headers: &reqwest::header::HeaderMap,
     sender: &mpsc::Sender<Update>,
     cancelled: &AtomicBool,
     paused: &(Mutex<bool>, Condvar),
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut response = request_with_retry(url, cancelled)?;
+    let mut response = request_with_retry(url, headers, cancelled)?;
     if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         return Err("Unexpected partial response for a new download".into());
     }
@@ -582,21 +622,42 @@ fn download(
 
 fn request_with_retry(
     url: &url::Url,
+    headers: &reqwest::header::HeaderMap,
     cancelled: &AtomicBool,
 ) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
+    let restrict_redirects = !headers.is_empty();
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects");
+            }
+            if let Some(first) = attempt.previous().first() {
+                if restrict_redirects
+                    && (first.scheme() != attempt.url().scheme()
+                        || first.host_str() != attempt.url().host_str()
+                        || first.port_or_known_default() != attempt.url().port_or_known_default())
+                {
+                    return attempt
+                        .error("Redirect to another origin is not allowed with custom headers");
+                }
+            }
+            attempt.follow()
+        }))
         .build()?;
     for attempt in 0..3 {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Download cancelled".into());
         }
-        match client.get(url.clone()).send() {
+        match client.get(url.clone()).headers(headers.clone()).send() {
             Ok(response)
                 if attempt < 2
                     && (response.status().is_server_error()
                         || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS) => {}
-            Ok(response) => return Ok(response.error_for_status()?),
+            Ok(response) if !response.status().is_success() => {
+                return Err(format!("Unexpected HTTP status: {}", response.status()).into())
+            }
+            Ok(response) => return Ok(response),
             Err(error) if attempt == 2 || !(error.is_connect() || error.is_timeout()) => {
                 return Err(error.into())
             }
@@ -642,6 +703,32 @@ fn download_name(url: &url::Url, disposition: Option<&str>) -> Result<String, &'
         .ok_or("The server did not provide a usable filename")
 }
 
+fn parse_request_headers(input: &str) -> Result<reqwest::header::HeaderMap, String> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    let mut headers = HeaderMap::new();
+    for (index, line) in input.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| format!("Header {} must contain ':'", index + 1))?;
+        let name = HeaderName::from_bytes(name.trim().as_bytes())
+            .map_err(|_| format!("Invalid header name on line {}", index + 1))?;
+        if matches!(
+            name.as_str(),
+            "host" | "range" | "if-range" | "content-length" | "transfer-encoding" | "connection"
+        ) {
+            return Err(format!("Header {} is controlled by Shelter", name));
+        }
+        let mut value = HeaderValue::from_str(value.trim())
+            .map_err(|_| format!("Invalid header value on line {}", index + 1))?;
+        value.set_sensitive(true);
+        headers.append(name, value);
+    }
+    Ok(headers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +761,35 @@ mod tests {
         assert!(download_name(&bad, None).is_err());
     }
 
+    #[test]
+    fn validates_custom_headers() {
+        let parsed = parse_request_headers("Authorization: Bearer example\nX-Test: value").unwrap();
+        assert_eq!(parsed.get("x-test").unwrap(), "value");
+        assert!(parsed.get("authorization").unwrap().is_sensitive());
+        assert!(parse_request_headers("Range: bytes=1-").is_err());
+        assert!(parse_request_headers("bad header").is_err());
+        assert!(parse_request_headers("Bad Name: value").is_err());
+    }
+
+    #[test]
+    fn sends_headers_but_blocks_cross_origin_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let count = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..count])
+                .to_lowercase()
+                .contains("x-secret: example"));
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://example.invalid/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let url = url::Url::parse(&format!("http://{address}/file")).unwrap();
+        let headers = parse_request_headers("X-Secret: example").unwrap();
+        assert!(request_with_retry(&url, &headers, &AtomicBool::new(false)).is_err());
+        server.join().unwrap();
+    }
+
     fn run_download(
         response: &'static [u8],
         existing: Option<&[u8]>,
@@ -701,6 +817,7 @@ mod tests {
         let result = download(
             &url,
             directory.clone(),
+            &reqwest::header::HeaderMap::new(),
             &sender,
             &AtomicBool::new(false),
             &(Mutex::new(false), Condvar::new()),
@@ -767,7 +884,12 @@ mod tests {
             }
         });
         let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
-        let response = request_with_retry(&url, &AtomicBool::new(false)).unwrap();
+        let response = request_with_retry(
+            &url,
+            &reqwest::header::HeaderMap::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         server.join().unwrap();
     }
@@ -815,6 +937,7 @@ mod tests {
             let outcome = download(
                 &url,
                 worker_directory,
+                &reqwest::header::HeaderMap::new(),
                 &updates,
                 &worker_cancelled,
                 &worker_paused,
