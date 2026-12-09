@@ -25,6 +25,19 @@ already exists. **Move Selected Files to Trash…** requires confirmation and
 only handles files Shelter can identify. **Download again** uses the original
 source in new history records and creates a separate transfer.
 
-On Fedora, install Rust, Cargo, pkgconf, GTK 4 and libadwaita development
-packages, then run `cargo run` from this directory. GTK 4 and libadwaita 1.4
-or newer are required. This prototype has not yet been validated on Linux.
+Use the sidebar to switch between download states and filter by tag. Open
+**Download Details** to view the original link and live transfer statistics.
+Select several rows to inspect them as a group. Right-click a row or press
+**Shift+F10** for its actions. In the download actions menu, **Edit Selected
+Tags** adds or removes tags in a batch. **Manage Tags** renames or removes
+tags throughout the list.
+
+Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
+**Alt+Enter** for details on the current selection.
+
+Install Rust, Cargo, pkgconf, GTK 4, libadwaita 1.4 or newer, and the GLib
+development tools (including `glib-compile-resources`). Run
+`cargo run --locked` from this directory. On Linux, `make install` installs
+the binary, desktop entry and selected icon. Set `PREFIX` and `DESTDIR` to
+choose the installation layout. The GNOME desktop flow still needs validation
+on Fedora.

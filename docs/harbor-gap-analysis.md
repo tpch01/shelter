@@ -36,22 +36,29 @@ siguen en sus propios puntos. Las pruebas automatizadas pasaron en macOS.
 
 ## 3. Interfaz de usuario
 
-- Navegación por todas, activas, pausadas, completadas, fallidas y canceladas.
-- Lista con estado, progreso, tamaño, velocidad y tiempo restante claramente diferenciados.
-- Vista de detalles completa y actualizada con origen, destino, tipo, tamaño y errores.
-- Abrir archivo, mostrarlo en su carpeta y copiar la URL de origen.
-- Menús contextuales, selección múltiple, acciones por estado e inspector para lotes.
-- Vista y gestión de etiquetas.
-- Estados vacíos, búsqueda sin resultados y errores claros.
-- Accesibilidad: teclado, nombres accesibles, foco y lectores de pantalla.
-- Ventanas y diálogos adaptados a GNOME.
-- Integrar el logo elegido como icono; reemplazar nombres e identificadores internos de Harbor y el icono genérico del archivo de escritorio.
+Implementada para las descargas directas. La compilación y las pruebas
+automatizadas pasaron en macOS. Queda la validación visual y con un lector
+de pantalla en GNOME.
+
+- [x] Navegar por todas las descargas y por los estados activas, en espera, pausadas, completadas, fallidas y canceladas.
+- [x] Mostrar estado, avance, tamaño, velocidad y tiempo restante.
+- [x] Consultar detalles en vivo con origen, destino, tipo, tamaño y errores.
+- [x] Abrir el archivo o su carpeta y copiar la URL de origen.
+- [x] Usar menús contextuales, selección múltiple e inspector con acciones por lote.
+- [x] Ver, filtrar y administrar etiquetas.
+- [x] Distinguir una lista vacía de una búsqueda sin resultados y mostrar errores.
+- [x] Añadir nombres accesibles, foco en los formularios y atajos de teclado.
+- [x] Adaptar la ventana a pantallas estrechas y usar controles de GTK y libadwaita.
+- [x] Integrar el icono elegido, el lanzador y la identidad `io.github.tpch01.Shelter`.
 
 ## 4. Etiquetas y organización
 
-- Añadir y quitar etiquetas por descarga; mostrarlas y filtrar por ellas.
-- Renombrar y eliminar etiquetas.
-- Aplicarlas a varias descargas y persistirlas con la cola.
+Las operaciones de etiquetas para descargas directas se incorporaron con la
+interfaz del punto 3.
+
+- [x] Añadir, quitar, mostrar y filtrar etiquetas de una descarga.
+- [x] Renombrar y eliminar etiquetas.
+- [x] Editar etiquetas de varias descargas y conservarlas en la cola y en el historial.
 
 ## 5. Descargas de video y audio
 
