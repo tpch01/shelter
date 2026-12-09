@@ -255,14 +255,21 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
             match update {
                 Update::Progress(bytes, total) => {
                     let downloaded = bytes as f64 / 1_000_000.0;
-                    let speed = downloaded / started.elapsed().as_secs_f64().max(0.001);
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    let speed = downloaded / elapsed;
                     let status = match total {
-                        Some(total) => format!(
-                            "Downloading · {:.1} of {:.1} MB · {:.1} MB/s average",
-                            downloaded,
-                            total as f64 / 1_000_000.0,
-                            speed
-                        ),
+                        Some(total) => {
+                            let remaining = estimate_remaining(bytes, total, elapsed)
+                                .map(|seconds| format!(" · ~{}s remaining", seconds))
+                                .unwrap_or_default();
+                            format!(
+                                "Downloading · {:.1} of {:.1} MB · {:.1} MB/s average{}",
+                                downloaded,
+                                total as f64 / 1_000_000.0,
+                                speed,
+                                remaining
+                            )
+                        }
                         None => {
                             format!("Downloading · {downloaded:.1} MB · {speed:.1} MB/s average")
                         }
@@ -298,6 +305,13 @@ fn start_download(url: url::Url, directory: PathBuf, list: &gtk::ListBox) {
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn estimate_remaining(bytes: u64, total: u64, elapsed: f64) -> Option<u64> {
+    if bytes == 0 || bytes >= total || !elapsed.is_finite() || elapsed <= 0.0 {
+        return None;
+    }
+    Some((((total - bytes) as f64 * elapsed) / bytes as f64).ceil() as u64)
 }
 
 fn record_history(row: &adw::ActionRow) {
@@ -376,6 +390,14 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn estimates_remaining_time_when_progress_is_known() {
+        assert_eq!(estimate_remaining(25, 100, 10.0), Some(30));
+        assert_eq!(estimate_remaining(0, 100, 10.0), None);
+        assert_eq!(estimate_remaining(100, 100, 10.0), None);
+        assert_eq!(estimate_remaining(10, 100, 0.0), None);
+    }
 
     fn run_download(
         response: &'static [u8],
