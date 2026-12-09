@@ -579,6 +579,14 @@ fn download(
     }
     let partial = directory.join(format!(".{name}.shelter-part"));
     let total = response.content_length();
+    let validator = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .cloned()
+        .filter(|etag| {
+            etag.to_str()
+                .is_ok_and(|text| text.starts_with('"') && text.ends_with('"'))
+        });
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled".into());
     }
@@ -588,6 +596,7 @@ fn download(
         .open(&partial)?;
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0;
+    let mut recovery_attempts = 0;
     loop {
         let (lock, wake) = paused;
         let mut is_paused = lock.lock().unwrap();
@@ -598,7 +607,38 @@ fn download(
         if cancelled.load(Ordering::Relaxed) {
             return Err("Download cancelled".into());
         }
-        let count = response.read(&mut buffer)?;
+        let count = match response.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                let (Some(expected), Some(etag)) = (total, validator.as_ref()) else {
+                    return Err(error.into());
+                };
+                if bytes == 0 || bytes >= expected || recovery_attempts >= 2 {
+                    return Err(error.into());
+                }
+                recovery_attempts += 1;
+                let mut resume_headers = headers.clone();
+                resume_headers.insert(reqwest::header::RANGE, format!("bytes={bytes}-").parse()?);
+                resume_headers.insert(reqwest::header::IF_RANGE, etag.clone());
+                let resumed = request_with_retry(url, &resume_headers, cancelled)?;
+                let expected_range = format!("bytes {bytes}-{}/{expected}", expected - 1);
+                if resumed.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                    || resumed
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        != Some(expected_range.as_str())
+                    || resumed.headers().get(reqwest::header::ETAG) != Some(etag)
+                    || resumed.content_length() != Some(expected - bytes)
+                {
+                    return Err(
+                        "Server did not provide a safe matching range for resumption".into(),
+                    );
+                }
+                response = resumed;
+                continue;
+            }
+        };
         if count == 0 {
             break;
         }
@@ -846,6 +886,48 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn resumes_truncated_body_only_with_matching_validator_and_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = first.read(&mut request).unwrap();
+            first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"version1\"\r\nConnection: close\r\n\r\nhello").unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            let count = second.read(&mut request).unwrap();
+            let text = String::from_utf8_lossy(&request[..count]).to_lowercase();
+            assert!(text.contains("range: bytes=5-"));
+            assert!(text.contains("if-range: \"version1\""));
+            second.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"version1\"\r\nConnection: close\r\n\r\nworld").unwrap();
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "shelter-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let (sender, _) = mpsc::channel();
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let result = download(
+            &url,
+            directory.clone(),
+            &reqwest::header::HeaderMap::new(),
+            &sender,
+            &AtomicBool::new(false),
+            &(Mutex::new(false), Condvar::new()),
+        );
+        server.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            std::fs::read(directory.join("file.txt")).unwrap(),
+            b"helloworld"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
