@@ -130,7 +130,7 @@ struct Worker {
 
 struct Entry {
     row: adw::ActionRow,
-    progress: gtk::ProgressBar,
+    columns: ui::RowColumns,
     metrics: Cell<Option<Metrics>>,
     primary: gtk::Button,
     cancel: gtk::Button,
@@ -189,9 +189,31 @@ impl Entry {
             status,
             Status::Waiting | Status::Active | Status::Paused
         ));
-        self.progress.set_visible(
-            status.holds_slot() || (status == Status::Paused && self.metrics.get().is_some()),
-        );
+        let (glyph, tone) = match status {
+            Status::Waiting => ("shelter-waiting-symbolic", "dim-label"),
+            Status::Active => ("shelter-active-symbolic", "accent"),
+            Status::Paused | Status::Pausing => ("shelter-paused-symbolic", "warning"),
+            Status::Cancelling | Status::Cancelled => ("shelter-cancelled-symbolic", "dim-label"),
+            Status::Failed => ("shelter-failed-symbolic", "error"),
+        };
+        self.columns.set_state(status.label(), glyph, tone);
+        if status != Status::Active {
+            let amount = self
+                .metrics
+                .get()
+                .map_or_else(|| glib::format_size(0).to_string(), Metrics::amount);
+            self.columns.set_transfer(&amount, "—", "");
+            if let Some(metrics) = self.metrics.get() {
+                self.columns.progress.set_fraction(
+                    metrics
+                        .total
+                        .filter(|total| *total > 0)
+                        .map_or(0.0, |total| (metrics.bytes as f64 / total as f64).min(1.0)),
+                );
+            }
+        } else {
+            self.columns.set_transfer("—", "—", "");
+        }
     }
 }
 
@@ -206,6 +228,7 @@ type RowAction = Box<dyn Fn(&Rc<Queue>, &adw::ActionRow)>;
 pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
+    table_header: adw::ActionRow,
     settings_path: PathBuf,
     settings: Cell<Settings>,
     entries: RefCell<Vec<Rc<Entry>>>,
@@ -215,7 +238,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn new(list: &gtk::ListBox, stack: &gtk::Stack) -> Rc<Self> {
+    pub fn new(list: &gtk::ListBox, stack: &gtk::Stack, table_header: &adw::ActionRow) -> Rc<Self> {
         let settings_path = glib::user_config_dir().join("shelter").join("queue.json");
         let settings = Settings::load(&settings_path).unwrap_or_else(|error| {
             eprintln!("Could not load Shelter queue preferences: {error}");
@@ -224,6 +247,7 @@ impl Queue {
         Rc::new(Self {
             list: list.downgrade(),
             stack: stack.downgrade(),
+            table_header: table_header.clone(),
             settings_path,
             settings: Cell::new(settings),
             entries: RefCell::default(),
@@ -247,8 +271,9 @@ impl Queue {
                         .build();
                     if let (Some(list), Some(stack)) = (self.list.upgrade(), self.stack.upgrade()) {
                         self.attach_context_menu(&row);
-                        self.attach_history(&row, entry);
-                        list.append(&row);
+                        let columns = self.make_columns(&row);
+                        self.attach_history(&row, entry, &columns);
+                        list.prepend(&row);
                         stack.set_visible_child_name("downloads");
                     }
                 }
@@ -324,18 +349,17 @@ impl Queue {
             .title_lines(1)
             .subtitle_lines(2)
             .build();
-        let progress = gtk::ProgressBar::builder()
-            .show_text(true)
-            .width_request(96)
+        let columns = self.make_columns(&row);
+        columns.set_source(Some(job.source()), job.created_at);
+        let primary = gtk::Button::builder()
             .valign(gtk::Align::Center)
+            .css_classes(["flat"])
             .build();
-        let primary = gtk::Button::builder().valign(gtk::Align::Center).build();
-        ui::accessible_label(&progress, "Download progress");
         let cancel = ui::icon_button("shelter-cancelled-symbolic", "Cancel download");
         cancel.set_valign(gtk::Align::Center);
-        row.add_suffix(&progress);
-        row.add_suffix(&primary);
-        row.add_suffix(&cancel);
+        cancel.add_css_class("flat");
+        columns.actions.prepend(&cancel);
+        columns.actions.prepend(&primary);
         let status = status_for(&job, headers.is_some());
         let mut message = match status {
             Status::Waiting => "Waiting in queue".into(),
@@ -362,7 +386,7 @@ impl Queue {
         }
         let entry = Rc::new(Entry {
             row,
-            progress,
+            columns,
             metrics: Cell::new(job.progress().map(|(bytes, total)| Metrics {
                 bytes,
                 total,
@@ -379,9 +403,6 @@ impl Queue {
             pending_removal: Cell::new(None),
         });
         entry.display(status, &message);
-        if let Some(metrics) = entry.metrics.get() {
-            update_progress_bar(&entry.progress, metrics);
-        }
         self.attach_context_menu(&entry.row);
         let weak_queue = Rc::downgrade(self);
         let weak_entry = Rc::downgrade(&entry);
@@ -402,7 +423,7 @@ impl Queue {
                 queue.pump();
             }
         });
-        list.append(&entry.row);
+        list.prepend(&entry.row);
         stack.set_visible_child_name("downloads");
         self.entries.borrow_mut().push(entry);
     }
@@ -436,7 +457,7 @@ impl Queue {
         }
         *entry.job.borrow_mut() = job.clone();
         self.display(entry, Status::Active, "Starting…");
-        entry.progress.set_fraction(0.0);
+        entry.columns.progress.set_fraction(0.0);
         let headers = entry.headers.borrow().clone().unwrap_or_default();
         let cancelled = Arc::new(AtomicBool::new(false));
         let paused = Arc::new((Mutex::new(false), Condvar::new()));
@@ -554,15 +575,15 @@ impl Queue {
                         }
                     }
                 }
-                entry.row.remove(&entry.primary);
-                entry.row.remove(&entry.cancel);
-                entry.row.remove(&entry.progress);
+                entry.columns.actions.remove(&entry.primary);
+                entry.columns.actions.remove(&entry.cancel);
                 let history = history::HistoryEntry {
                     id: Some(job.id().into()),
                     name: entry.row.title().to_string(),
                     status: format!("Saved to {}", path.display()),
                     recipe: Some(job.recipe()),
                     size: job.progress().map(|(bytes, _)| bytes).or(Some(0)),
+                    created_at: job.created_at,
                     owned_file: job.completed_file(&path),
                     path: Some(path),
                 };
@@ -572,7 +593,7 @@ impl Queue {
                         if let Err(error) = job.forget(&store) {
                             self.error("Could not finish saving download history", &error);
                         }
-                        self.attach_history(&entry.row, history);
+                        self.attach_history(&entry.row, history, &entry.columns);
                     }
                     Err(error) => {
                         entry.row.set_widget_name("shelter-completed");
@@ -580,7 +601,13 @@ impl Queue {
                             "{} · Could not save history: {error}",
                             history.status
                         ));
-                        self.attach_open(&entry.row, &history);
+                        entry.columns.set_state(
+                            "Completed",
+                            "shelter-completed-symbolic",
+                            "success",
+                        );
+                        entry.columns.progress.set_fraction(1.0);
+                        self.attach_open(&entry.columns, &history);
                     }
                 }
                 self.invalidate();
@@ -855,17 +882,36 @@ impl Queue {
         select.grab_focus();
     }
 
-    fn attach_open(self: &Rc<Self>, row: &adw::ActionRow, entry: &history::HistoryEntry) {
+    fn make_columns(self: &Rc<Self>, row: &adw::ActionRow) -> ui::RowColumns {
+        let columns = ui::RowColumns::new(row, &self.table_header);
+        let more = ui::icon_button("view-more-symbolic", "Download Row Actions");
+        more.add_css_class("flat");
+        let queue = Rc::downgrade(self);
+        more.connect_clicked(glib::clone!(
+            #[weak]
+            row,
+            move |_| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.context_menu(&row, None);
+                }
+            }
+        ));
+        columns.actions.append(&more);
+        columns
+    }
+
+    fn attach_open(self: &Rc<Self>, columns: &ui::RowColumns, entry: &history::HistoryEntry) {
         if let Some(path) = entry.downloaded_path() {
             let button = ui::icon_button("document-open-symbolic", "Open downloaded file");
             button.set_valign(gtk::Align::Center);
+            button.add_css_class("flat");
             let queue = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(queue) = queue.upgrade() {
                     queue.open_path(&path);
                 }
             });
-            row.add_suffix(&button);
+            columns.actions.prepend(&button);
         }
     }
 
@@ -1221,45 +1267,54 @@ impl Queue {
         }
     }
 
-    fn attach_history(self: &Rc<Self>, row: &adw::ActionRow, entry: history::HistoryEntry) {
-        row.set_widget_name(match entry.outcome() {
-            history::Outcome::Completed => "shelter-completed",
-            history::Outcome::Failed => "shelter-failed",
-            history::Outcome::Cancelled => "shelter-cancelled",
-        });
+    fn attach_history(
+        self: &Rc<Self>,
+        row: &adw::ActionRow,
+        entry: history::HistoryEntry,
+        columns: &ui::RowColumns,
+    ) {
+        let outcome = entry.outcome();
+        let (key, label, icon, tone) = match outcome {
+            history::Outcome::Completed => (
+                "shelter-completed",
+                "Completed",
+                "shelter-completed-symbolic",
+                "success",
+            ),
+            history::Outcome::Failed => (
+                "shelter-failed",
+                "Failed",
+                "shelter-failed-symbolic",
+                "error",
+            ),
+            history::Outcome::Cancelled => (
+                "shelter-cancelled",
+                "Cancelled",
+                "shelter-cancelled-symbolic",
+                "dim-label",
+            ),
+        };
+        row.set_widget_name(key);
         row.set_subtitle(&entry.status);
-        self.attach_open(row, &entry);
-        if let Some(recipe) = entry.recipe.clone() {
-            let retry = gtk::Button::builder()
-                .icon_name("view-refresh-symbolic")
-                .tooltip_text("Download again")
-                .valign(gtk::Align::Center)
-                .build();
-            let queue = Rc::downgrade(self);
-            retry.connect_clicked(move |_| {
-                let Some(queue) = queue.upgrade() else {
-                    return;
-                };
-                queue.redownload(&recipe);
+        row.set_title_lines(1);
+        row.set_subtitle_lines(1);
+        columns.set_state(label, icon, tone);
+        columns.set_source(
+            entry.recipe.as_ref().map(direct::Recipe::source),
+            entry.created_at,
+        );
+        columns
+            .progress
+            .set_fraction(if outcome == history::Outcome::Completed {
+                1.0
+            } else {
+                0.0
             });
-            row.add_suffix(&retry);
-        }
-        let remove = gtk::Button::builder()
-            .icon_name("edit-delete-symbolic")
-            .tooltip_text("Remove entry and keep the file")
-            .valign(gtk::Align::Center)
-            .build();
-        let queue = Rc::downgrade(self);
-        remove.connect_clicked(glib::clone!(
-            #[weak]
-            row,
-            move |_| {
-                if let Some(queue) = queue.upgrade() {
-                    queue.remove_history(&row);
-                }
-            }
-        ));
-        row.add_suffix(&remove);
+        let amount = entry
+            .size
+            .map_or_else(|| "—".into(), |bytes| glib::format_size(bytes).to_string());
+        columns.set_transfer(&amount, "—", "");
+        self.attach_open(columns, &entry);
         self.history.borrow_mut().push(HistoryRow {
             row: row.clone(),
             entry,
@@ -1960,7 +2015,13 @@ fn show_progress(
         }),
     };
     entry.metrics.set(Some(metrics));
-    update_progress_bar(&entry.progress, metrics);
+    update_progress_bar(&entry.columns.progress, metrics);
+    let eta = metrics
+        .eta
+        .map_or_else(String::new, |eta| format!("{} left", duration_label(eta)));
+    entry
+        .columns
+        .set_transfer(&metrics.amount(), &metrics.speed_text(), &eta);
     let mut stats = vec![metrics.amount(), metrics.speed_text()];
     if let Some(eta) = metrics.eta {
         stats.push(format!("{} left", duration_label(eta)));

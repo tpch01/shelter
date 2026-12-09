@@ -25,6 +25,10 @@ already exists. **Move Selected Files to Trash…** requires confirmation and
 only handles files Shelter can identify. **Download again** uses the original
 source in new history records and creates a separate transfer.
 
+When the window is wide enough, the download table shows the name, status,
+transfer progress, source, speed, and creation date. Narrow windows use
+compact rows. Dates are shown for downloads whose creation time was recorded.
+
 Use the sidebar to switch between download states and filter by tag. Open
 **Download Details** to view the original link and live transfer statistics.
 Select several rows to inspect them as a group. Right-click a row or press

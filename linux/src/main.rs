@@ -42,7 +42,7 @@ fn build_ui(app: &adw::Application) {
     let stack = &library.stack;
     let add = &library.add;
     let header = &library.header;
-    let queue = queue::Queue::new(list, stack);
+    let queue = queue::Queue::new(list, stack, &library.table_header);
     queue.restore();
     queue.attach_tag_filter(&library);
     header.pack_end(&queue.actions());

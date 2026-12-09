@@ -43,6 +43,7 @@ type RowFilter = Box<dyn Fn(&adw::ActionRow) -> bool>;
 pub struct Library {
     pub window: adw::ApplicationWindow,
     pub header: adw::HeaderBar,
+    pub table_header: adw::ActionRow,
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
     pub add: gtk::Button,
@@ -83,10 +84,10 @@ impl Library {
             .build();
         list.set_placeholder(Some(&placeholder));
         let clamp = adw::Clamp::builder()
-            .maximum_size(1000)
-            .margin_start(18)
-            .margin_end(18)
-            .margin_top(18)
+            .maximum_size(1440)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(6)
             .margin_bottom(18)
             .child(&list)
             .build();
@@ -95,9 +96,19 @@ impl Library {
             .child(&clamp)
             .vexpand(true)
             .build();
+        let table_header = table_heading();
+        let toolbar_heading = adw::Clamp::builder()
+            .maximum_size(1440)
+            .margin_start(12)
+            .margin_end(12)
+            .child(&table_header)
+            .build();
+        let downloads = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        downloads.append(&toolbar_heading);
+        downloads.append(&scroll);
         let stack = gtk::Stack::new();
         stack.add_named(&empty, Some("empty"));
-        stack.add_named(&scroll, Some("downloads"));
+        stack.add_named(&downloads, Some("downloads"));
         stack.set_visible_child_name("empty");
 
         let header = adw::HeaderBar::new();
@@ -193,18 +204,27 @@ impl Library {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Shelter")
-            .default_width(900)
+            .default_width(1160)
             .default_height(620)
             .width_request(350)
             .height_request(360)
             .content(&split)
             .build();
-        let narrow =
-            adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 670sp").unwrap());
+        use adw::BreakpointConditionLengthType::{MaxWidth, MinWidth};
+        let width =
+            |kind, value| adw::BreakpointCondition::new_length(kind, value, adw::LengthUnit::Sp);
+        let narrow = adw::Breakpoint::new(width(MaxWidth, 670.0));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         narrow.add_setter(&split, "show-sidebar", Some(&false.to_value()));
         narrow.add_setter(&toggle_sidebar, "visible", Some(&true.to_value()));
+        narrow.add_setter(&table_header, "visible", Some(&false.to_value()));
         window.add_breakpoint(narrow);
+        let compact_table = adw::Breakpoint::new(adw::BreakpointCondition::new_and(
+            width(MinWidth, 671.0),
+            width(MaxWidth, 1020.0),
+        ));
+        compact_table.add_setter(&table_header, "visible", Some(&false.to_value()));
+        window.add_breakpoint(compact_table);
 
         let selected = Rc::new(Cell::new(Filter::All));
         let extra_filter: Rc<RefCell<Option<RowFilter>>> = Rc::default();
@@ -290,6 +310,7 @@ impl Library {
         Self {
             window,
             header,
+            table_header,
             stack,
             list,
             add,
@@ -600,4 +621,187 @@ pub fn reveal_file(path: std::path::PathBuf, parent: Option<gtk::Window>) {
             open_file(&folder, parent.as_ref());
         }
     });
+}
+
+const TABLE_WIDTHS: [i32; 5] = [109, 145, 112, 92, 83];
+const ROW_ACTIONS_WIDTH: i32 = 108;
+const COLUMN_GAP: i32 = 10;
+
+fn column(width: i32) -> gtk::Box {
+    let cell = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    cell.set_width_request(width);
+    cell.set_valign(gtk::Align::Center);
+    cell
+}
+
+fn cell_label() -> gtk::Label {
+    gtk::Label::builder()
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(1)
+        .build()
+}
+
+fn table_heading() -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title("Name")
+        .activatable(false)
+        .selectable(false)
+        .build();
+    row.add_css_class("heading");
+    let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
+    for (label, width) in ["Status", "Transfer", "Source", "Speed", "Created"]
+        .into_iter()
+        .zip(TABLE_WIDTHS)
+    {
+        let cell = column(width);
+        let title = cell_label();
+        title.set_text(label);
+        title.add_css_class("dim-label");
+        cell.append(&title);
+        suffix.append(&cell);
+    }
+    suffix.append(&column(ROW_ACTIONS_WIDTH));
+    row.add_suffix(&suffix);
+    row
+}
+
+#[derive(Clone)]
+pub struct RowColumns {
+    pub actions: gtk::Box,
+    pub progress: gtk::ProgressBar,
+    amount: gtk::Label,
+    state: gtk::Label,
+    state_icon: gtk::Image,
+    source: gtk::Label,
+    source_kind: gtk::Label,
+    speed: gtk::Label,
+    eta: gtk::Label,
+    created: gtk::Label,
+}
+
+impl RowColumns {
+    pub fn new(row: &adw::ActionRow, heading: &adw::ActionRow) -> Self {
+        let suffix = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
+        let values = gtk::Box::new(gtk::Orientation::Horizontal, COLUMN_GAP);
+        let [status_width, transfer_width, source_width, speed_width, date_width] = TABLE_WIDTHS;
+
+        let state_cell = column(status_width);
+        let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let state_icon = gtk::Image::from_icon_name("shelter-waiting-symbolic");
+        let state = cell_label();
+        state.set_hexpand(true);
+        status.append(&state_icon);
+        status.append(&state);
+        state_cell.append(&status);
+        values.append(&state_cell);
+
+        let transfer = column(transfer_width);
+        let progress = gtk::ProgressBar::builder().hexpand(true).build();
+        accessible_label(&progress, "Download progress");
+        let amount = cell_label();
+        amount.add_css_class("dim-label");
+        amount.add_css_class("caption");
+        amount.add_css_class("numeric");
+        transfer.append(&progress);
+        transfer.append(&amount);
+        values.append(&transfer);
+
+        let source_cell = column(source_width);
+        let source = cell_label();
+        let source_kind = cell_label();
+        source_kind.add_css_class("dim-label");
+        source_kind.add_css_class("caption");
+        source_cell.append(&source);
+        source_cell.append(&source_kind);
+        values.append(&source_cell);
+
+        let speed_cell = column(speed_width);
+        let speed = cell_label();
+        speed.add_css_class("numeric");
+        let eta = cell_label();
+        eta.add_css_class("dim-label");
+        eta.add_css_class("caption");
+        speed_cell.append(&speed);
+        speed_cell.append(&eta);
+        values.append(&speed_cell);
+
+        let created_cell = column(date_width);
+        let created = cell_label();
+        created.add_css_class("numeric");
+        created_cell.append(&created);
+        values.append(&created_cell);
+        heading
+            .bind_property("visible", &values, "visible")
+            .sync_create()
+            .build();
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        actions.set_width_request(ROW_ACTIONS_WIDTH);
+        actions.set_valign(gtk::Align::Center);
+        actions.set_halign(gtk::Align::End);
+        suffix.append(&values);
+        suffix.append(&actions);
+        row.add_suffix(&suffix);
+        Self {
+            actions,
+            progress,
+            amount,
+            state,
+            state_icon,
+            source,
+            source_kind,
+            speed,
+            eta,
+            created,
+        }
+    }
+
+    pub fn set_source(&self, source: Option<&str>, created: u64) {
+        let url = source.and_then(|source| url::Url::parse(source).ok());
+        let host = url.as_ref().and_then(url::Url::host_str);
+        self.source.set_text(host.unwrap_or("—"));
+        self.source.set_tooltip_text(host);
+        let kind = match url.as_ref() {
+            Some(url) if crate::mediafire::share(url).is_some() => "MediaFire",
+            Some(_) => "Direct download",
+            None => "",
+        };
+        self.source_kind.set_text(kind);
+        let date = (created > 0)
+            .then(|| glib::DateTime::from_unix_local((created / 1_000_000) as i64).ok())
+            .flatten();
+        if let Some(date) = date {
+            let short = date.format("%x").unwrap_or_default();
+            let full = date.format("%x %X").unwrap_or_default();
+            self.created.set_text(&short);
+            self.created.set_tooltip_text(Some(&full));
+        } else {
+            self.created.set_text("—");
+            self.created.set_tooltip_text(None);
+        }
+    }
+
+    pub fn set_state(&self, state: &str, icon: &str, tone: &str) {
+        self.state.set_text(state);
+        self.state_icon.set_icon_name(Some(icon));
+        for widget in [
+            self.state.upcast_ref::<gtk::Widget>(),
+            self.state_icon.upcast_ref(),
+        ] {
+            for class in ["success", "warning", "error", "accent", "dim-label"] {
+                if tone == class {
+                    widget.add_css_class(class);
+                } else {
+                    widget.remove_css_class(class);
+                }
+            }
+        }
+    }
+
+    pub fn set_transfer(&self, amount: &str, speed: &str, eta: &str) {
+        self.amount.set_text(amount);
+        self.speed.set_text(speed);
+        self.eta.set_text(eta);
+    }
 }
