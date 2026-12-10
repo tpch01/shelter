@@ -1203,16 +1203,11 @@ impl RowColumns {
         }
     }
 
-    pub fn set_source(&self, source: Option<&str>, created: u64) {
+    pub fn set_source(&self, source: Option<&str>, created: u64, kind: &str) {
         let url = source.and_then(|source| url::Url::parse(source).ok());
         let host = url.as_ref().and_then(url::Url::host_str);
         self.source.set_text(host.unwrap_or("—"));
         self.source.set_tooltip_text(host);
-        let kind = match url.as_ref() {
-            Some(url) if crate::mediafire::share(url).is_some() => "MediaFire",
-            Some(_) => "Descarga directa",
-            None => "",
-        };
         self.source_kind.set_text(kind);
         if let Some(date) = recorded_date(created) {
             let short = date.format("%x").unwrap_or_default();

@@ -2,9 +2,10 @@
 Name=Shelter
 GenericName=Download Manager
 Comment=Manage and resume file downloads
-Exec=shelter
+Exec=shelter %U
 Icon=io.github.tpch01.Shelter
 Terminal=false
 Type=Application
 Categories=Network;FileTransfer;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
 StartupNotify=true

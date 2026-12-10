@@ -1,6 +1,6 @@
 use crate::{
-    direct, estimate_remaining, history, parse_request_headers, report_error, tags, traffic, ui,
-    Update,
+    direct, estimate_remaining, history, parse_request_headers, report_error, tags, torrent,
+    traffic, ui, Update,
 };
 use adw::prelude::*;
 use gtk::glib;
@@ -131,12 +131,14 @@ fn next_waiting(statuses: &[Status], limit: u32) -> Option<usize> {
 struct Worker {
     cancelled: Arc<AtomicBool>,
     paused: Arc<(Mutex<bool>, Condvar)>,
+    reannounce: Arc<AtomicBool>,
 }
 
 struct Entry {
     row: adw::ActionRow,
     columns: ui::RowColumns,
     metrics: Cell<Option<Metrics>>,
+    torrent_activity: RefCell<torrent::Activity>,
     primary: gtk::Button,
     cancel: gtk::Button,
     job: RefCell<direct::Job>,
@@ -355,7 +357,7 @@ impl Queue {
             .subtitle_lines(2)
             .build();
         let columns = self.make_columns(&row);
-        columns.set_source(Some(job.source()), job.created_at);
+        columns.set_source(Some(job.source()), job.created_at, job.kind_label());
         let primary = gtk::Button::builder()
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
@@ -398,6 +400,7 @@ impl Queue {
                 speed: None,
                 eta: None,
             })),
+            torrent_activity: RefCell::default(),
             primary,
             cancel,
             job: RefCell::new(job),
@@ -436,9 +439,22 @@ impl Queue {
     fn pump(self: &Rc<Self>) {
         loop {
             let entries = self.entries.borrow();
+            let torrent_running = entries
+                .iter()
+                .any(|entry| entry.status.get().holds_slot() && entry.job.borrow().is_torrent());
             let states = entries
                 .iter()
-                .map(|entry| entry.status.get())
+                .map(|entry| {
+                    let status = entry.status.get();
+                    if torrent_running
+                        && status == Status::Waiting
+                        && entry.job.borrow().is_torrent()
+                    {
+                        Status::Paused
+                    } else {
+                        status
+                    }
+                })
                 .collect::<Vec<_>>();
             let Some(index) = next_waiting(&states, self.settings.get().limit) else {
                 return;
@@ -468,13 +484,16 @@ impl Queue {
         let headers = entry.headers.borrow().clone().unwrap_or_default();
         let cancelled = Arc::new(AtomicBool::new(false));
         let paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let reannounce = Arc::new(AtomicBool::new(false));
         *entry.worker.borrow_mut() = Some(Worker {
             cancelled: cancelled.clone(),
             paused: paused.clone(),
+            reannounce: reannounce.clone(),
         });
         let keep_both = entry.keep_both.get();
         let (sender, receiver) = mpsc::channel();
         let traffic = self.traffic.clone();
+        let torrent_policy = self.torrent_policy();
         std::thread::spawn(move || {
             let controls = direct::Controls {
                 updates: &sender,
@@ -482,6 +501,7 @@ impl Queue {
                 paused: &paused,
                 yield_when_paused: true,
                 traffic: Some(&traffic),
+                torrent: Some((&torrent_policy, &reannounce)),
             };
             let result = direct::download(
                 &mut job,
@@ -519,6 +539,27 @@ impl Queue {
                         show_progress(&entry, bytes, total, bytes - *base, started.elapsed());
                     }
                     Ok(Update::Progress(..)) => {}
+                    Ok(Update::Torrent(activity)) => {
+                        if entry.status.get() == Status::Active {
+                            let speed = format!("{}/s", glib::format_size(activity.download_rate));
+                            entry.columns.set_transfer(
+                                &entry
+                                    .metrics
+                                    .get()
+                                    .map_or_else(|| "—".into(), Metrics::amount),
+                                &speed,
+                                &format!("{} pares", activity.peers),
+                            );
+                            if activity.seeding {
+                                entry.columns.set_state(
+                                    "Compartiendo",
+                                    "shelter-completed-symbolic",
+                                    "success",
+                                );
+                            }
+                        }
+                        *entry.torrent_activity.borrow_mut() = activity;
+                    }
                     Ok(Update::Finished(job, finish)) => {
                         queue.finish(&entry, *job, finish);
                         return glib::ControlFlow::Break;
@@ -547,6 +588,7 @@ impl Queue {
 
     fn finish(self: &Rc<Self>, entry: &Rc<Entry>, job: direct::Job, finish: Finished) {
         entry.worker.borrow_mut().take();
+        *entry.torrent_activity.borrow_mut() = torrent::Activity::default();
         *entry.job.borrow_mut() = job;
         if let Some(trash_data) = entry.pending_removal.take() {
             if self.remove_transfer(entry, trash_data) {
@@ -923,14 +965,7 @@ impl Queue {
                 tone,
                 source: Some(job.source().into()),
                 destination: Some(job.directory.clone()),
-                kind: if job.media().is_some() {
-                    "Video y audio"
-                } else {
-                    match crate::mediafire::share(&url::Url::parse(job.source()).ok()?) {
-                        Some(_) => "MediaFire",
-                        None => "Descarga directa",
-                    }
-                },
+                kind: job.kind_label(),
                 amount: Some(
                     metrics.map_or_else(|| glib::format_size(0).to_string(), Metrics::amount),
                 ),
@@ -942,10 +977,18 @@ impl Queue {
                 eta: metrics
                     .filter(|_| status == Status::Active)
                     .and_then(|metrics| metrics.eta.map(duration_label)),
-                message: row
-                    .subtitle()
-                    .map(|status| status.to_string())
-                    .filter(|_| status != Status::Active),
+                message: if status == Status::Active && job.is_torrent() {
+                    let activity = transfer.torrent_activity.borrow();
+                    Some(format!(
+                        "{} pares · ↑ {}/s",
+                        activity.peers,
+                        glib::format_size(activity.upload_rate)
+                    ))
+                } else {
+                    row.subtitle()
+                        .map(|status| status.to_string())
+                        .filter(|_| status != Status::Active)
+                },
                 tags: self.tags_for_id(Some(job.id())),
                 file: None,
                 created_at: job.created_at,
@@ -967,18 +1010,10 @@ impl Queue {
             .recipe
             .as_ref()
             .map(|recipe| recipe.source().to_owned());
-        let kind = if item.recipe.as_ref().is_some_and(direct::Recipe::is_media) {
-            "Video y audio"
-        } else {
-            match source
-                .as_ref()
-                .and_then(|source| url::Url::parse(source).ok())
-            {
-                Some(url) if crate::mediafire::share(&url).is_some() => "MediaFire",
-                Some(_) => "Descarga directa",
-                None => "Descarga",
-            }
-        };
+        let kind = item
+            .recipe
+            .as_ref()
+            .map_or("Descarga", direct::Recipe::kind_label);
         let outcome = item.outcome();
         let (state, icon, tone) = match outcome {
             history::Outcome::Completed => ("Completado", "shelter-completed-symbolic", "success"),
@@ -1290,6 +1325,33 @@ impl Queue {
             "Edit Tags…",
             Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
         );
+        if self.find_transfer(row).is_some_and(|entry| {
+            entry.job.borrow().is_torrent() && entry.status.get() == Status::Active
+        }) {
+            add(
+                "Torrent trackers…",
+                Box::new(|queue, row| {
+                    let (Some(entry), Some(parent)) = (queue.find_transfer(row), queue.parent())
+                    else {
+                        return;
+                    };
+                    crate::torrent_dialog::trackers(
+                        &parent,
+                        &entry.torrent_activity.borrow().trackers,
+                    );
+                }),
+            );
+            add(
+                "Reannounce torrent",
+                Box::new(|queue, row| {
+                    if let Some(entry) = queue.find_transfer(row) {
+                        if let Some(worker) = entry.worker.borrow().as_ref() {
+                            worker.reannounce.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }),
+            );
+        }
         for (label, action) in [
             ("Open File", FileAction::Open),
             ("Show in Folder", FileAction::Reveal),
@@ -1386,6 +1448,7 @@ impl Queue {
         columns.set_source(
             entry.recipe.as_ref().map(direct::Recipe::source),
             entry.created_at,
+            entry.recipe.as_ref().map_or("", direct::Recipe::kind_label),
         );
         columns
             .progress
@@ -1719,7 +1782,7 @@ impl Queue {
         let rates = &library.rates;
         let mut sample_at = Instant::now();
         let mut received = self.traffic.received();
-        let mut rate = String::from("0 KB/s");
+        let mut rates_text = String::new();
         let queue = Rc::downgrade(self);
         glib::timeout_add_local(
             Duration::from_millis(200),
@@ -1774,13 +1837,26 @@ impl Queue {
                         } else {
                             format!("{}/s", glib::format_size(bytes_per_second))
                         };
-                        if rate != new_rate {
-                            rates.set_text(&format!("↓ {new_rate}     ↑ 0 KB/s"));
+                        let upload = queue
+                            .entries
+                            .borrow()
+                            .iter()
+                            .filter(|entry| entry.status.get() == Status::Active)
+                            .map(|entry| entry.torrent_activity.borrow().upload_rate)
+                            .sum::<u64>();
+                        let upload = if upload == 0 {
+                            "0 KB/s".into()
+                        } else {
+                            format!("{}/s", glib::format_size(upload))
+                        };
+                        let text = format!("↓ {new_rate}     ↑ {upload}");
+                        if rates_text != text {
+                            rates.set_text(&text);
                             ui::accessible_label(
                                 &rates,
-                                &format!("Descarga: {new_rate}. Subida: 0 KB/s."),
+                                &format!("Descarga: {new_rate}. Subida: {upload}."),
                             );
-                            rate = new_rate;
+                            rates_text = text;
                         }
                         sample_at = now;
                         received = total;
@@ -2013,6 +2089,7 @@ impl Queue {
         self.add_remove_actions(&popover, &content);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         append_window_action("Descargar video o audio…", "win.add-media");
+        append_window_action("Añadir torrent o magnet…", "win.add-torrent");
         append_window_action("Gestionar etiquetas…", "win.manage-tags");
         append_window_action("Preferencias de descarga…", "win.preferences");
         popover.set_child(Some(&content));
@@ -2170,6 +2247,10 @@ impl Queue {
             }
             BatchAction::Resume | BatchAction::Retry => self.resume_many(targets),
         }
+    }
+
+    pub fn torrent_policy(&self) -> torrent::Policy {
+        torrent::Policy::default()
     }
 
     pub fn show_preferences(self: &Rc<Self>) {
@@ -2412,6 +2493,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: true,
             traffic: None,
+            torrent: None,
         };
         let error =
             direct::download(&mut job, &store, &HeaderMap::new(), false, &controls).unwrap_err();

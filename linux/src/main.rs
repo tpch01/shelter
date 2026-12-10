@@ -7,6 +7,8 @@ mod media_dialog;
 mod mediafire;
 mod queue;
 mod tags;
+mod torrent;
+mod torrent_dialog;
 mod traffic;
 mod ui;
 use gtk::glib;
@@ -23,7 +25,10 @@ const APP_ID: &str = "io.github.tpch01.Shelter";
 fn main() -> glib::ExitCode {
     gtk::gio::resources_register_include!("shelter.gresource").expect("embedded Shelter resources");
     glib::set_application_name("Shelter");
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
     app.connect_startup(|_| {
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::IconTheme::for_display(&display)
@@ -34,6 +39,18 @@ fn main() -> glib::ExitCode {
         set_macos_app_icon();
     });
     app.connect_activate(build_ui);
+    app.connect_open(|app, files, _| {
+        build_ui(app);
+        if let Some(window) = app.active_window() {
+            for file in files {
+                let _ = gtk::prelude::WidgetExt::activate_action(
+                    &window,
+                    "win.open-torrent",
+                    Some(&file.uri().to_variant()),
+                );
+            }
+        }
+    });
     app.run()
 }
 
@@ -119,6 +136,23 @@ fn build_ui(app: &adw::Application) {
             move || media_dialog::show(&queue)
         ),
     );
+    ui::action(
+        &window,
+        "add-torrent",
+        &[],
+        glib::clone!(
+            #[weak]
+            queue,
+            move || torrent_dialog::show(&queue, None)
+        ),
+    );
+    let open_torrent = gtk::gio::SimpleAction::new("open-torrent", Some(glib::VariantTy::STRING));
+    open_torrent.connect_activate(glib::clone!(
+        #[weak]
+        queue,
+        move |_, uri| torrent_dialog::show(&queue, uri.and_then(glib::Variant::str))
+    ));
+    window.add_action(&open_torrent);
     add.connect_clicked(glib::clone!(
         #[weak]
         window,
@@ -184,6 +218,13 @@ fn build_ui(app: &adw::Application) {
                 move |dialog, response| {
                     if response == gtk::ResponseType::Accept {
                         let text = entry.text().to_string();
+                        if url::Url::parse(text.trim()).is_ok_and(|url| {
+                            torrent::is_magnet(&url) || url.path().to_ascii_lowercase().ends_with(".torrent")
+                        }) {
+                            torrent_dialog::show(&queue, Some(text.trim()));
+                            dialog.close();
+                            return;
+                        }
                         match url::Url::parse(&text) {
                             Ok(url) if matches!(url.scheme(), "http" | "https") => {
                                 let buffer = headers.buffer();
@@ -279,6 +320,7 @@ fn choose_download_folder(parent: &gtk::Window, selected: impl Fn(PathBuf) + 'st
 enum Update {
     Name(String),
     Progress(u64, Option<u64>),
+    Torrent(torrent::Activity),
     Finished(Box<direct::Job>, queue::Finished),
 }
 
@@ -607,6 +649,7 @@ mod tests {
                 updates: sender,
                 yield_when_paused: false,
                 traffic: None,
+                torrent: None,
             },
         )
     }
@@ -697,6 +740,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: false,
             traffic: None,
+            torrent: None,
         };
         assert!(direct::download(&mut job, &store, &Default::default(), false, &controls).is_err());
         drop(job);
@@ -746,6 +790,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: false,
             traffic: None,
+            torrent: None,
         };
         assert!(
             direct::download(&mut job, &store, &Default::default(), false, &controls)
@@ -849,6 +894,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: false,
             traffic: Some(&meter),
+            torrent: None,
         };
         let result = direct::download(&mut job, &store, &Default::default(), false, &controls);
         worker.join().unwrap();
