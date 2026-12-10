@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Shelter Downloads",
+  "version": "0.1.0",
+  "description": "Send a selected link or the current page to Shelter.",
+  "permissions": ["activeTab", "contextMenus", "nativeMessaging"],
+  "action": { "default_title": "Download with Shelter" },
+  "background": { "scripts": ["shelter-browser.js"] },
+  "browser_specific_settings": {
+    "gecko": { "id": "downloads@shelter.tpch01.github.io", "strict_min_version": "128.0" }
+  }
+}
