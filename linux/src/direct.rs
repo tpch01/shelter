@@ -1,4 +1,4 @@
-use crate::{download_name, request_with_retry, safe_filename, Update};
+use crate::{download_name, media, request_with_retry, safe_filename, Update};
 use reqwest::blocking::Response;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE,
@@ -38,6 +38,10 @@ pub struct Job {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media: Option<media::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_output: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -46,9 +50,15 @@ pub struct Recipe {
     directory: PathBuf,
     needs_headers: bool,
     parallel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media: Option<media::Selection>,
 }
 
 impl Recipe {
+    pub fn is_media(&self) -> bool {
+        self.media.is_some()
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -68,12 +78,14 @@ impl Recipe {
         if !matches!(url.scheme(), "http" | "https") || !self.directory.is_absolute() {
             return Err(invalid());
         }
-        Ok(Job::new(
+        let mut job = Job::new(
             &url,
             self.directory.clone(),
             self.needs_headers,
             self.parallel,
-        ))
+        );
+        job.media.clone_from(&self.media);
+        Ok(job)
     }
 }
 
@@ -239,11 +251,22 @@ impl Job {
             queue_state: QueueState::Interrupted,
             created_at: gtk::glib::real_time().max(0) as u64,
             started_at: None,
+            media: None,
+            media_output: None,
         }
     }
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub fn with_media(mut self, selection: media::Selection) -> Self {
+        self.media = Some(selection);
+        self
+    }
+
+    pub fn media(&self) -> Option<&media::Selection> {
+        self.media.as_ref()
     }
 
     pub fn recipe(&self) -> Recipe {
@@ -252,6 +275,7 @@ impl Job {
             directory: self.directory.clone(),
             needs_headers: self.needs_headers,
             parallel: self.parallel,
+            media: self.media.clone(),
         }
     }
 
@@ -259,6 +283,7 @@ impl Job {
         self.transfer
             .as_ref()
             .map(|transfer| transfer.name.clone())
+            .or_else(|| self.media.as_ref().map(|media| media.title.clone()))
             .unwrap_or_else(|| {
                 download_name(&Url::parse(&self.source).expect("validated source"), None)
             })
@@ -274,10 +299,17 @@ impl Job {
     }
 
     fn partial(&self) -> PathBuf {
+        if let Some(name) = &self.media_output {
+            return self.media_directory().join(name);
+        }
         self.directory.join(format!(
             ".shelter-{}.part",
             self.stage.as_deref().unwrap_or(&self.id)
         ))
+    }
+
+    fn media_directory(&self) -> PathBuf {
+        self.directory.join(format!(".shelter-media-{}", self.id))
     }
 
     fn record(&self, store: &Path) -> PathBuf {
@@ -335,7 +367,15 @@ impl Job {
     pub fn remove(&self, store: &Path, trash_data: bool) -> io::Result<()> {
         let _lock = self.lock(store)?;
         if trash_data {
-            Self::load(&self.record(store))?.trash_payload()?;
+            let record = Self::load(&self.record(store))?;
+            record.trash_payload()?;
+            if record.media.is_some() {
+                match fs::remove_dir_all(record.media_directory()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
         fs::remove_file(self.record(store))?;
         fs::remove_file(self.record(store).with_extension("lock"))?;
@@ -393,6 +433,9 @@ impl Job {
                 .is_some_and(|stage| !gtk::glib::uuid_string_is_valid(stage))
             || path.file_stem().and_then(|name| name.to_str()) != Some(job.id())
             || !job.directory.is_absolute()
+            || job.media_output.as_ref().is_some_and(|name| {
+                !safe_filename(name) || job.media.is_none() || job.publication.is_none()
+            })
             || !Url::parse(&job.source).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
             || job
                 .transfer
@@ -446,7 +489,7 @@ impl Controls<'_> {
         Ok(())
     }
 
-    fn check_stream(&self) -> Result<()> {
+    pub(crate) fn check_stream(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err("Download cancelled".into());
         }
@@ -463,7 +506,7 @@ impl Controls<'_> {
         Ok(())
     }
 
-    fn progress(&self, bytes: u64, total: Option<u64>) {
+    pub(crate) fn progress(&self, bytes: u64, total: Option<u64>) {
         let _ = self.updates.send(Update::Progress(bytes, total));
     }
 }
@@ -480,7 +523,11 @@ pub fn download(
     if job.failure.take().is_some() {
         job.save(store)?;
     }
-    let result = run_attempts(job, store, headers, keep_both, controls);
+    let result = if let Some(selection) = job.media.clone() {
+        download_media(job, store, keep_both, controls, &selection)
+    } else {
+        run_attempts(job, store, headers, keep_both, controls)
+    };
     if let Err(error) = &result {
         if paused_error(error.as_ref()) {
             job.queue_state = QueueState::Paused;
@@ -495,6 +542,49 @@ pub fn download(
         }
     }
     result
+}
+
+fn download_media(
+    job: &mut Job,
+    store: &Path,
+    keep_both: bool,
+    controls: &Controls<'_>,
+    selection: &media::Selection,
+) -> Result<PathBuf> {
+    controls.check_stream()?;
+    let directory = job.media_directory();
+    if job.publication.is_none() {
+        let name = media::download(&job.source, selection, &directory, controls)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(directory.join(&name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err("The media engine did not produce a regular file".into());
+        }
+        file.sync_all()?;
+        File::open(&directory)?.sync_all()?;
+        job.transfer = Some(Transfer {
+            url: job.source.clone(),
+            name: name.clone(),
+            total: Some(meta.len()),
+            etag: None,
+            committed: meta.len(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        });
+        job.media_output = Some(name.clone());
+        job.publication = Some(Publication {
+            name,
+            length: meta.len(),
+        });
+        job.save(store)?;
+    }
+    let path = publish(job, store, keep_both)?;
+    let _ = fs::remove_file(directory.join(media::OUTPUT_RECORD));
+    let _ = fs::remove_dir(directory);
+    Ok(path)
 }
 
 fn run_attempts(

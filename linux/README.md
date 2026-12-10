@@ -6,6 +6,15 @@ files on servers that provide byte ranges and a strong ETag. Public MediaFire
 file and view links resolve to the download, and public folder links open a
 file picker that includes entries from subfolders.
 
+**Descargar video o audio…** in the sidebar menu uses `yt-dlp` to look up a
+single item's title and formats before adding it to the queue. You can keep the
+best available video, choose a specific resolution or audio stream, or extract
+audio as MP3. Install `yt-dlp` and `ffmpeg` in the application’s PATH. FFmpeg
+merges separate video and audio streams and converts audio when requested.
+Shelter resumes media fragments when the source and yt-dlp support it.
+Media files are published from a private staging directory using the same
+destination conflict handling as direct downloads.
+
 Pause closes the current stream when the worker can stop reading and frees
 a slot in the queue. When Shelter reopens, waiting jobs without custom headers
 can start automatically. Previously active downloads appear paused. Use
