@@ -385,26 +385,21 @@ fn preview_in(
         check()?;
         daemon.check_binding()?;
         let status = daemon.status(&gid)?;
-        match status["status"].as_str() {
-            Some("paused") => {
-                let title = status["bittorrent"]["info"]["name"]
-                    .as_str()
-                    .ok_or("Torrent metadata contains no title")?
-                    .to_owned();
-                let files = files(&status, &payload)?;
-                if files.is_empty() {
-                    return Err("Torrent metadata contains no files".into());
-                }
+        if let Some(title) = status["bittorrent"]["info"]["name"].as_str() {
+            let files = files(&status, &payload)?;
+            if !files.is_empty() {
                 return Ok(Preview {
-                    title,
+                    title: title.into(),
                     metadata,
                     files,
                     trackers: trackers(&status),
                 });
             }
-            Some("error" | "removed") => return Err("Could not load torrent metadata".into()),
-            _ => std::thread::sleep(POLL_INTERVAL),
         }
+        if matches!(status["status"].as_str(), Some("error" | "removed")) {
+            return Err("Could not load torrent metadata".into());
+        }
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -602,7 +597,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the patched aria2-next runtime on PATH"]
-    fn pauses_recovers_and_publishes_a_torrent_from_a_local_web_seed() {
+    fn pauses_recovers_and_publishes_only_selected_torrent_files() {
         let root =
             std::env::temp_dir().join(format!("shelter-test-{}", gtk::glib::uuid_string_random()));
         private_directory(&root).unwrap();
@@ -610,15 +605,18 @@ mod tests {
         let address = server.local_addr().unwrap();
         server.set_nonblocking(true).unwrap();
         let body = b"Shelter torrent fixture";
+        let mut unused = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha1).unwrap();
+        unused.update(&[0; 16384]);
         let mut checksum = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha1).unwrap();
         checksum.update(body);
         let hash = checksum.digest();
-        let seed = format!("http://{address}/fixture.bin");
+        let seed = format!("http://{address}/");
         let mut metainfo = format!(
-            "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:",
+            "d4:infod5:filesld6:lengthi16384e4:pathl5:a.bineed6:lengthi{}e4:pathl5:b.bineee4:name7:fixture12:piece lengthi16384e6:pieces40:",
             body.len()
         )
         .into_bytes();
+        metainfo.extend(unused.digest());
         metainfo.extend(hash);
         metainfo.extend(format!("e8:url-list{}:{seed}e", seed.len()).into_bytes());
         let path = root.join("test.torrent");
@@ -643,13 +641,20 @@ mod tests {
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let preview = preview(&source, &policy, &cancelled).unwrap();
-                assert_eq!(preview.title, "fixture.bin");
-                assert_eq!(preview.files[0].size, body.len() as u64);
+                assert_eq!(preview.title, "fixture");
+                assert_eq!(preview.files.len(), 2);
+                let file = preview
+                    .files
+                    .iter()
+                    .find(|file| file.path.ends_with("b.bin"))
+                    .unwrap();
+                assert_eq!(file.size, body.len() as u64);
+                let selected = vec![file.index];
                 let mut job = crate::direct::Job::new(&source, root.clone(), false, false)
                     .with_torrent(Selection {
                         title: preview.title,
                         metadata: preview.metadata,
-                        files: vec![preview.files[0].index],
+                        files: selected.clone(),
                         sequential: true,
                         seed_ratio: None,
                         added_trackers: vec![],
@@ -681,10 +686,7 @@ mod tests {
                     .pop()
                     .unwrap()
                     .unwrap();
-                assert_eq!(
-                    job.torrent_selection().unwrap().files,
-                    vec![preview.files[0].index]
-                );
+                assert_eq!(job.torrent_selection().unwrap().files, selected);
                 *paused.0.lock().unwrap() = false;
                 resumed.store(true, Ordering::Relaxed);
                 let result = crate::direct::download(
@@ -725,6 +727,10 @@ mod tests {
                         }
                         let request =
                             String::from_utf8_lossy(&request[..received]).to_ascii_lowercase();
+                        if !request.starts_with("get /fixture/b.bin ") {
+                            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            continue;
+                        }
                         if request.contains("\r\nrange:") {
                             write!(
                                 stream,
@@ -752,7 +758,10 @@ mod tests {
             }
             worker.join().unwrap()
         });
-        assert_eq!(fs::read(result.unwrap()).unwrap(), body);
+        let published = result.unwrap();
+        assert_eq!(published, root.join("b.bin"));
+        assert_eq!(fs::read(published).unwrap(), body);
+        assert!(!root.join("a.bin").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

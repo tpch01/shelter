@@ -80,7 +80,7 @@ interfaz del punto 3.
 - [x] Vigilar una carpeta para abrir el diálogo de importación y configurar el puerto entrante.
 - [x] Declarar asociaciones de torrents y magnets en el lanzador de Linux.
 - [x] Guardar el estado del motor aparte y publicar únicamente los archivos seleccionados sin sobreescribir archivos existentes.
-- [ ] Verificar en Fedora la compilación de aria2-next y las asociaciones, y probar magnets y siembra con pares controlados.
+- [ ] Verificar en Fedora la compilación de aria2-next y las asociaciones. En macOS se validaron la selección, la pausa, la recuperación y el bloqueo de subidas con un `.torrent`. La prueba local de magnet agotó el tiempo esperando metadatos.
 
 ## 7. Red, velocidad y privacidad
 
