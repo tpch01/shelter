@@ -319,6 +319,7 @@ fn select(queue: &Rc<Queue>, source: Url, preview: torrent::Preview) {
             let start_paused = paused.is_active();
             choose_download_folder(
                 dialog.upcast_ref(),
+                queue.desktop_settings().destination(true),
                 glib::clone!(
                     #[weak]
                     queue,

@@ -140,7 +140,7 @@ fn spin(group: &adw::PreferencesGroup, title: &str, value: f64, max: f64) -> gtk
     input
 }
 
-fn browse(
+pub(crate) fn browse(
     group: &adw::PreferencesGroup,
     parent: &gtk::Window,
     title: &'static str,

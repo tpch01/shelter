@@ -7,6 +7,7 @@ mod media_dialog;
 mod mediafire;
 mod network;
 mod network_dialog;
+mod preferences;
 mod queue;
 mod tags;
 mod torrent;
@@ -41,6 +42,13 @@ fn main() -> glib::ExitCode {
         set_macos_app_icon();
     });
     app.connect_activate(build_ui);
+    let show = gtk::gio::SimpleAction::new("show", None);
+    show.connect_activate(glib::clone!(
+        #[weak]
+        app,
+        move |_, _| app.activate()
+    ));
+    app.add_action(&show);
     app.connect_open(|app, files, _| {
         build_ui(app);
         if let Some(window) = app.active_window() {
@@ -273,13 +281,8 @@ fn build_ui(app: &adw::Application) {
                                     Some("Select"),
                                     Some("Cancel"),
                                 );
-                                if let Some(folder) =
-                                    glib::user_special_dir(glib::UserDirectory::Downloads)
-                                {
-                                    let _ = chooser.set_current_folder(Some(
-                                        &gtk::gio::File::for_path(folder),
-                                    ));
-                                }
+                                let folder = queue.desktop_settings().destination(false);
+                                let _ = chooser.set_current_folder(Some(&gtk::gio::File::for_path(folder)));
                                 let connections = connections.value_as_int() as u8;
                                 let paused = start_paused.is_active();
                                 chooser.connect_response(glib::clone!(
@@ -321,7 +324,11 @@ fn build_ui(app: &adw::Application) {
     window.present();
 }
 
-fn choose_download_folder(parent: &gtk::Window, selected: impl Fn(PathBuf) + 'static) {
+fn choose_download_folder(
+    parent: &gtk::Window,
+    initial: PathBuf,
+    selected: impl Fn(PathBuf) + 'static,
+) {
     let chooser = gtk::FileChooserNative::new(
         Some("Choose Download Folder"),
         Some(parent),
@@ -329,9 +336,7 @@ fn choose_download_folder(parent: &gtk::Window, selected: impl Fn(PathBuf) + 'st
         Some("Select"),
         Some("Cancel"),
     );
-    if let Some(folder) = glib::user_special_dir(glib::UserDirectory::Downloads) {
-        let _ = chooser.set_current_folder(Some(&gtk::gio::File::for_path(folder)));
-    }
+    let _ = chooser.set_current_folder(Some(&gtk::gio::File::for_path(initial)));
     chooser.connect_response(move |chooser, response| {
         if response == gtk::ResponseType::Accept {
             if let Some(folder) = chooser.file().and_then(|file| file.path()) {

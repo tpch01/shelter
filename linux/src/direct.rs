@@ -27,6 +27,8 @@ pub struct Job {
     source: String,
     stage: Option<String>,
     pub directory: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temporary: Option<PathBuf>,
     pub needs_headers: bool,
     pub parallel: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +297,7 @@ impl Job {
             source: url.to_string(),
             stage: None,
             directory,
+            temporary: None,
             needs_headers,
             parallel,
             connections: None,
@@ -394,22 +397,41 @@ impl Job {
         &self.id
     }
 
+    pub fn set_temporary_folder(&mut self, path: &Path) -> io::Result<()> {
+        if !path.as_os_str().is_empty() {
+            let path = path.canonicalize()?;
+            if !path.is_dir() || path.metadata()?.dev() != self.directory.metadata()?.dev() {
+                return Err(io::Error::other(
+                    "The temporary folder must be on the same filesystem as the destination",
+                ));
+            }
+            self.temporary = Some(path);
+        }
+        Ok(())
+    }
+
+    fn staging_folder(&self) -> &Path {
+        self.temporary.as_deref().unwrap_or(&self.directory)
+    }
+
     fn partial(&self) -> PathBuf {
         if let Some(name) = &self.media_output {
             return self.media_directory().join(name);
         }
-        self.directory.join(format!(
+        self.staging_folder().join(format!(
             ".shelter-{}.part",
             self.stage.as_deref().unwrap_or(&self.id)
         ))
     }
 
     fn media_directory(&self) -> PathBuf {
-        self.directory.join(format!(".shelter-media-{}", self.id))
+        self.staging_folder()
+            .join(format!(".shelter-media-{}", self.id))
     }
 
     fn torrent_directory(&self) -> PathBuf {
-        self.directory.join(format!(".shelter-torrent-{}", self.id))
+        self.staging_folder()
+            .join(format!(".shelter-torrent-{}", self.id))
     }
 
     fn record(&self, store: &Path) -> PathBuf {
@@ -548,6 +570,10 @@ impl Job {
                 .is_some_and(|stage| !gtk::glib::uuid_string_is_valid(stage))
             || path.file_stem().and_then(|name| name.to_str()) != Some(job.id())
             || !job.directory.is_absolute()
+            || job
+                .temporary
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
             || job.media_output.as_ref().is_some_and(|name| {
                 !safe_filename(name) || job.media.is_none() || job.publication.is_none()
             })
@@ -1008,7 +1034,7 @@ fn download_attempt(
                     }
                     Err(error) => return Err(error.into()),
                 };
-                File::open(&job.directory)?.sync_all()?;
+                File::open(job.staging_folder())?.sync_all()?;
                 file
             }
         };
@@ -1384,6 +1410,9 @@ fn publish(job: &mut Job, store: &Path, keep_both: bool) -> Result<PathBuf> {
         match move_exclusive(&partial, &destination) {
             Ok(()) => {
                 File::open(&job.directory)?.sync_all()?;
+                if let Some(parent) = partial.parent() {
+                    File::open(parent)?.sync_all()?;
+                }
                 return Ok(destination);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
