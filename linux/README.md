@@ -1,7 +1,7 @@
 # Shelter for Linux (early prototype)
 
 Shelter downloads HTTP and HTTPS URLs to a folder you choose. The Add Download
-dialog accepts optional request headers and can use two connections for large
+dialog accepts optional request headers and can use up to eight connections for large
 files on servers that provide byte ranges and a strong ETag. Public MediaFire
 file and view links resolve to the download, and public folder links open a
 file picker that includes entries from subfolders.
@@ -14,19 +14,22 @@ merges separate video and audio streams and converts audio when requested.
 Shelter resumes media fragments when the source and yt-dlp support it.
 Media files are published from a private staging directory using the same
 destination conflict handling as direct downloads.
+Set the default media format and the default number of HTTP connections in
+**Preferencias de descarga…**.
 
 **Añadir torrent o magnet…** previews the contents of a local `.torrent`,
 a torrent URL, or a magnet. Choose files, sequential mode, and which trackers
 to use before queuing. The active torrent's row menu shows trackers and can
-reannounce. The desktop entry advertises torrent files and magnet links.
+reannounce. Pause the torrent to edit its trackers from the row menu.
+The desktop entry advertises torrent files and magnet links.
 Shelter runs one torrent at a time alongside HTTP and media downloads. Pause
 and cancel preserve private engine state for a later retry. After completion,
 Shelter publishes the selected files without overwriting existing files.
 
 Torrent downloads use the patched `aria2-next` engine documented in
 `Vendor/TorrentRuntime/README.md`. Install a build for the host platform
-in Shelter’s PATH. The macOS binaries already in the repository can be used
-for local development. Linux installations require a separate Linux build.
+in Shelter’s PATH. See [the Linux build instructions](../Vendor/TorrentRuntime/README.md#linux).
+The macOS binaries already in the repository can be used for local development.
 
 Pause closes the current stream when the worker can stop reading and frees
 a slot in the queue. When Shelter reopens, waiting jobs without custom headers
@@ -47,11 +50,33 @@ already exists. **Move Selected Files to Trash…** requires confirmation and
 only handles files Shelter can identify. **Download again** uses the original
 source in new history records and creates a separate transfer.
 
-The header has transfer rates, Add, Pause/Resume, Clear Completed, and traffic
-profiles. Download speed reflects data received
-by Shelter. Direct file downloads do not send file payloads, so upload is zero.
-Balanced caps aggregate downloads at 25 MiB/s and Quiet at 5 MiB/s. Unlimited
-removes the cap, and Custom accepts a limit in KiB/s.
+The header has download and torrent upload rates, Add, Pause/Resume, Clear
+Completed, and traffic profiles. Balanced sets 25 MiB/s and Quiet sets 5 MiB/s.
+Unlimited removes the cap, and Custom accepts a limit in KiB/s. Shelter divides
+the active cap between the HTTP budget and running external engines. yt-dlp
+restarts with its saved fragments when its share changes.
+
+**Red y torrents…** sets the HTTP proxy, torrent upload policy, upload cap,
+incoming port, network interface, IP blocklist, and import folder. The proxy
+accepts an HTTP endpoint without credentials. The blocklist accepts IPv4 and
+IPv6 addresses and CIDRs, one per line. A new `.torrent` in the import folder
+opens its contents for review. The upload switch defaults to off. Turning it
+on enables file uploads during transfers and lets each new torrent opt into
+seeding at a specific ratio.
+
+For torrent routing through an existing VPN, enter the operating system's VPN
+interface, such as `wg0` or `tun0`. Shelter requires that interface to be up
+with an assigned address, binds the engine to it, and stops the transfer if
+the address set changes or the interface disappears. This binding covers
+torrents and remote torrent metadata. Host DNS and the VPN connection itself
+remain managed by the operating system. Applying a new proxy or torrent
+policy pauses affected downloads until resumed.
+
+Request headers are kept in memory. The history and unfinished transfer
+records use private file permissions. The history can retain source URLs
+for downloading again, or omit them from new entries through **Red y
+torrents…**. Unfinished jobs keep their sources for recovery. The app
+suppresses raw engine diagnostics, which can contain URLs and tracker data.
 
 The table shows the name, status, transfer progress, source, speed, and creation
 date when space permits. The compact table keeps the name, status, progress, and
@@ -75,7 +100,8 @@ Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
 
 Install Rust, Cargo, pkgconf, GTK 4, libadwaita 1.4 or newer, and the GLib
 development tools (including `glib-compile-resources`). Run
-`cargo run --locked` from this directory. On Linux, `make install` installs
+`cargo run --locked` from this directory. Install `yt-dlp`, `ffmpeg` and
+`ffprobe` for the optional media features. On Linux, `make install` installs
 the binary, desktop entry and selected icon. Set `PREFIX` and `DESTDIR` to
 choose the installation layout. The GNOME desktop flow still needs validation
 on Fedora.
