@@ -105,6 +105,7 @@ fn build_ui(app: &adw::Application) {
     ));
     queue.load_tags();
     queue.restore();
+    queue.attach_automation();
     queue.attach_header(&library);
     queue.attach_details(&library);
     queue.watch_torrents();
@@ -352,6 +353,7 @@ enum Update {
     Name(String),
     Progress(u64, Option<u64>),
     Torrent(torrent::Activity),
+    TorrentFiles(Vec<torrent::TorrentFile>),
     Finished(Box<direct::Job>, queue::Finished),
 }
 
