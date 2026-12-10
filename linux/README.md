@@ -105,6 +105,38 @@ tags throughout the list.
 Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
 **Alt+Enter** for details on the current selection.
 
+## Import links and connect browsers
+
+Use **Importar enlaces…** or **Ctrl/Cmd+Shift+N** to paste several HTTP(S)
+links or magnets, or to import a UTF-8 text file. Separate links with line
+breaks or whitespace. Lines beginning with `#` are skipped and duplicate
+links are imported once per batch. A batch uses the folder you choose.
+
+The Linux desktop entry opens `.torrent` files and magnets. It also handles
+`shelter://add?url=...` with a percent-encoded HTTP(S) or magnet URL. These
+links open an import dialog for review before queueing.
+
+Run `make browser` to create unpacked extensions under `target/browser`.
+`make install` places the same extensions under
+`PREFIX/share/shelter/browser`. In Firefox, load the Firefox manifest as a
+temporary add-on from **about:debugging → This Firefox**. In Chromium or
+Chrome, enable **Developer mode** under **Extensions** and load the Chromium
+directory unpacked. Register the connection from **Preferences → Browsers**
+or run `shelter-browser --install firefox`, `--install chromium` or
+`--install chrome` with the installed host executable. The extension adds
+**Download with Shelter** to the link context menu and can send the current
+tab from its toolbar button.
+
+The browser connection passes only the URL the user selects. A signed download
+URL can be sent directly while it remains valid. For HTTP downloads that
+require a session, a browser-provided download URL plus explicit, same-origin
+request headers can be entered in Shelter. The extension keeps browsing
+cookies and session credentials in the browser. Downloads relying on
+cross-origin session credentials should be handled by the browser.
+
+Native messaging references for [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
+and [Chromium](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).
+
 ## Command line and agents
 
 With Shelter open, run `shelter-cli --help` to see the available commands.
