@@ -1,0 +1,619 @@
+use crate::{direct::Controls, engine::Process, request_with_retry, safe_filename, Update};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::error::Error;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use url::Url;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const MAX_METADATA: usize = 4 * 1024 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Selection {
+    pub title: String,
+    pub metadata: Option<String>,
+    pub files: Vec<u32>,
+    pub sequential: bool,
+    pub seed_ratio: Option<f64>,
+    pub added_trackers: Vec<String>,
+    pub excluded_trackers: Vec<String>,
+}
+
+pub struct Preview {
+    pub title: String,
+    pub metadata: Option<String>,
+    pub files: Vec<TorrentFile>,
+    pub trackers: Vec<String>,
+}
+
+pub struct TorrentFile {
+    pub index: u32,
+    pub path: PathBuf,
+    pub size: u64,
+    selected: bool,
+}
+
+impl Selection {
+    pub fn accepts(&self, url: &Url) -> bool {
+        match &self.metadata {
+            Some(data) => {
+                matches!(url.scheme(), "file" | "http" | "https")
+                    && data.len() <= MAX_METADATA.div_ceil(3) * 4
+            }
+            None => is_magnet(url),
+        }
+    }
+}
+
+pub fn is_magnet(url: &Url) -> bool {
+    url.scheme() == "magnet"
+        && url.query_pairs().any(|(key, value)| {
+            key == "xt"
+                && value.strip_prefix("urn:btih:").is_some_and(|hash| {
+                    (hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                || (hash.len() == 32 && hash.bytes().all(|byte| {
+                    matches!(byte.to_ascii_uppercase(), b'A'..=b'Z' | b'2'..=b'7')
+                }))
+                })
+        })
+}
+
+#[derive(Clone, Default)]
+pub struct Policy {
+    pub uploads: bool,
+    pub port: u16,
+    pub upload_rate: u64,
+    pub proxy: Option<String>,
+    pub interface: Option<String>,
+    pub blocklist: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Activity {
+    pub peers: u64,
+    pub download_rate: u64,
+    pub upload_rate: u64,
+    pub seeding: bool,
+    pub trackers: Vec<String>,
+}
+
+struct Daemon {
+    process: Process,
+    client: reqwest::blocking::Client,
+    url: String,
+    token: String,
+}
+
+impl Daemon {
+    fn start(
+        state: &Path,
+        policy: &Policy,
+        network: bool,
+        preview: bool,
+        download_rate: u64,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        private_directory(state)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let peer_port = if preview || policy.port == 0 {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+                .local_addr()?
+                .port()
+        } else {
+            policy.port
+        };
+        let secret = gtk::glib::uuid_string_random();
+        let session = state.join("session");
+        let mut command = Command::new("aria2-next");
+        command
+            .current_dir(state)
+            .args([
+                "--no-conf=true",
+                "--enable-rpc=true",
+                "--rpc-listen-all=false",
+                "--bt-enable-lpd=false",
+                "--bt-port-mapping=false",
+                "--auto-file-renaming=false",
+                "--allow-overwrite=false",
+                "--force-save=true",
+                "--save-session-interval=5",
+                "--detach-share-only=false",
+                "--save-session=session",
+                "--state-dir=.",
+            ])
+            .stdout(Stdio::null())
+            .arg(format!("--rpc-listen-port={port}"))
+            .arg(format!("--rpc-secret={secret}"))
+            .arg(format!("--stop-with-process={}", std::process::id()))
+            .arg(format!("--listen-port={peer_port}"))
+            .arg(format!("--enable-dht={network}"))
+            .arg(format!(
+                "--bt-enable-uploads={}",
+                policy.uploads && !preview
+            ))
+            .arg(format!("--max-overall-upload-limit={}", policy.upload_rate))
+            .arg(format!("--max-overall-download-limit={download_rate}"));
+        if let Some(interface) = &policy.interface {
+            command.arg(format!("--bt-interface={interface}"));
+        }
+        if let Some(proxy) = &policy.proxy {
+            command.arg(format!("--bt-proxy={proxy}"));
+        }
+        if !preview && session.is_file() {
+            command.arg("--input-file=session");
+        }
+        let mut daemon = Self {
+            process: Process::start(&mut command, "aria2-next")?,
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(800))
+                .build()?,
+            url: format!("http://127.0.0.1:{port}/jsonrpc"),
+            token: format!("token:{secret}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            check()?;
+            if daemon.call("aria2.getVersion", vec![]).is_ok() {
+                if !policy.blocklist.is_empty() {
+                    daemon.call("aria2.setBtPeerBlocklist", vec![json!(policy.blocklist)])?;
+                }
+                return Ok(daemon);
+            }
+            if daemon.process.status()?.is_some() || Instant::now() >= deadline {
+                return Err(
+                    "Could not start aria2-next. Check the engine version and listen port".into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn call(&self, method: &str, mut params: Vec<Value>) -> Result<Value> {
+        params.insert(0, json!(self.token));
+        let body = json!({"jsonrpc": "2.0", "id": "shelter", "method": method, "params": params});
+        let response = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()
+            .map_err(|error| error.without_url())?;
+        let result: Value = serde_json::from_reader(response.take(16 * 1024 * 1024))?;
+        result.get("result").cloned().ok_or_else(|| {
+            format!(
+                "Torrent engine rejected {method} (code {})",
+                result["error"]["code"]
+            )
+            .into()
+        })
+    }
+
+    fn add(&self, source: &Url, metadata: Option<&str>, options: Value) -> Result<String> {
+        let result = if let Some(metadata) = metadata {
+            self.call(
+                "aria2.addTorrent",
+                vec![json!(metadata), json!([]), options],
+            )?
+        } else {
+            self.call("aria2.addUri", vec![json!([source.as_str()]), options])?
+        };
+        Ok(result
+            .as_str()
+            .ok_or("Torrent engine returned no download ID")?
+            .into())
+    }
+
+    fn status(&self, gid: &str) -> Result<Value> {
+        self.call("aria2.tellStatus", vec![json!(gid)])
+    }
+}
+
+pub fn private_directory(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && path.symlink_metadata()?.is_dir() =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub fn preview(source: &Url, policy: &Policy, cancelled: &AtomicBool) -> Result<Preview> {
+    let metadata = if source.scheme() == "file" {
+        let path = source
+            .to_file_path()
+            .map_err(|_| "Choose a local torrent file")?;
+        Some(encode_metadata(File::open(path)?)?)
+    } else if matches!(source.scheme(), "http" | "https") {
+        Some(encode_metadata(request_with_retry(
+            source,
+            &Default::default(),
+            cancelled,
+        )?)?)
+    } else if is_magnet(source) {
+        None
+    } else {
+        return Err("Enter a torrent URL or a valid magnet link".into());
+    };
+    let root = std::env::temp_dir().join(format!(
+        "shelter-torrent-{}",
+        gtk::glib::uuid_string_random()
+    ));
+    private_directory(&root)?;
+    let result = preview_in(source, metadata, policy, cancelled, &root);
+    let _ = fs::remove_dir_all(root);
+    result
+}
+
+fn encode_metadata(reader: impl Read) -> Result<String> {
+    let mut data = Vec::new();
+    reader
+        .take(MAX_METADATA as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_METADATA || data.first() != Some(&b'd') {
+        return Err("Expected a torrent file smaller than 4 MiB".into());
+    }
+    Ok(STANDARD.encode(data))
+}
+
+fn preview_in(
+    source: &Url,
+    metadata: Option<String>,
+    policy: &Policy,
+    cancelled: &AtomicBool,
+    root: &Path,
+) -> Result<Preview> {
+    let payload = root.join("payload");
+    private_directory(&payload)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let check = || {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Torrent preview cancelled".into());
+        }
+        if Instant::now() > deadline {
+            return Err("Torrent metadata lookup timed out".into());
+        }
+        Ok(())
+    };
+    let daemon = Daemon::start(
+        &root.join("engine"),
+        policy,
+        metadata.is_none(),
+        true,
+        0,
+        &check,
+    )?;
+    let gid = daemon.add(
+        source,
+        metadata.as_deref(),
+        json!({
+            "dir": payload,
+            "pause": metadata.is_some().to_string(),
+            "pause-metadata": "true",
+            "seed-time": "0"
+        }),
+    )?;
+    loop {
+        check()?;
+        let status = daemon.status(&gid)?;
+        match status["status"].as_str() {
+            Some("paused") => {
+                let title = status["bittorrent"]["info"]["name"]
+                    .as_str()
+                    .ok_or("Torrent metadata contains no title")?
+                    .to_owned();
+                let files = files(&status, &payload)?;
+                if files.is_empty() {
+                    return Err("Torrent metadata contains no files".into());
+                }
+                return Ok(Preview {
+                    title,
+                    metadata,
+                    files,
+                    trackers: trackers(&status),
+                });
+            }
+            Some("error" | "removed") => return Err("Could not load torrent metadata".into()),
+            _ => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
+fn number(value: &Value) -> u64 {
+    value
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .or_else(|| value.as_u64())
+        .unwrap_or_default()
+}
+
+fn files(status: &Value, payload: &Path) -> Result<Vec<TorrentFile>> {
+    status["files"].as_array().into_iter().flatten().map(|file| {
+        let path = Path::new(file["path"].as_str().ok_or("Invalid torrent file path")?)
+            .strip_prefix(payload)?;
+        if path.as_os_str().is_empty() || path.components().any(|component| {
+            !matches!(component, Component::Normal(name) if name.to_str().is_some_and(safe_filename))
+        }) {
+            return Err("Unsafe torrent file path".into());
+        }
+        Ok(TorrentFile {
+            index: number(&file["index"]).try_into()?,
+            path: path.to_owned(),
+            size: number(&file["length"]),
+            selected: file["selected"].as_str() == Some("true") || file["selected"].as_bool() == Some(true),
+        })
+    }).collect()
+}
+
+fn trackers(status: &Value) -> Vec<String> {
+    status["bittorrent"]["announceList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn tracker_url(text: &str) -> Option<String> {
+    let url = Url::parse(text).ok()?;
+    (matches!(url.scheme(), "http" | "https" | "udp")
+        && url.host_str().is_some()
+        && !text.contains(','))
+    .then(|| url.to_string())
+}
+
+pub struct Completed {
+    pub files: Vec<TorrentFile>,
+    pub bytes: u64,
+}
+
+pub fn download(
+    source: &Url,
+    selection: &Selection,
+    root: &Path,
+    gid: &str,
+    controls: &Controls<'_>,
+    policy: &Policy,
+    reannounce: &AtomicBool,
+) -> Result<Completed> {
+    controls.check_stream()?;
+    private_directory(root)?;
+    let payload = root.join("payload");
+    private_directory(&payload)?;
+    let mut rate = controls.traffic.map_or(0, crate::traffic::Meter::rate);
+    let daemon = Daemon::start(&root.join("engine"), policy, true, false, rate, &|| {
+        controls.check_stream()
+    })?;
+    if daemon.status(gid).is_err() {
+        let mut options = json!({
+            "dir": payload,
+            "gid": gid,
+            "pause": "true",
+            "pause-metadata": "true",
+            "force-sequential": selection.sequential.to_string(),
+            "bt-tracker": selection.added_trackers.join(","),
+            "bt-exclude-tracker": selection.excluded_trackers.join(","),
+            "check-integrity": "true",
+            "seed-time": "0",
+        });
+        if let Some(ratio) = selection.seed_ratio.filter(|_| policy.uploads) {
+            options.as_object_mut().unwrap().remove("seed-time");
+            options["seed-ratio"] = json!(ratio.to_string());
+        }
+        if selection.metadata.is_some() {
+            options["select-file"] = json!(indexes(selection));
+        }
+        daemon.add(source, selection.metadata.as_deref(), options)?;
+    }
+    let mut previous_bytes = None;
+    loop {
+        if let Err(error) = controls.check_stream() {
+            let _ = daemon.call("aria2.forcePause", vec![json!(gid)]);
+            let _ = daemon.call("aria2.saveSession", vec![]);
+            return Err(error);
+        }
+        let new_rate = controls.traffic.map_or(0, crate::traffic::Meter::rate);
+        if rate != new_rate {
+            daemon.call(
+                "aria2.changeGlobalOption",
+                vec![json!({"max-overall-download-limit": new_rate.to_string()})],
+            )?;
+            rate = new_rate;
+        }
+        let status = daemon.status(gid)?;
+        if reannounce.swap(false, Ordering::Relaxed) {
+            let _ = daemon.call("aria2.forceBtAnnounce", vec![json!(gid)]);
+        }
+        let bytes = number(&status["completedLength"]);
+        let total = number(&status["totalLength"]);
+        controls.progress(bytes, (total > 0).then_some(total));
+        let _ = controls.updates.send(Update::Torrent(Activity {
+            peers: number(&status["connections"]),
+            download_rate: number(&status["downloadSpeed"]),
+            upload_rate: number(&status["uploadSpeed"]),
+            seeding: status["bittorrent"]["state"].as_str() == Some("seeding")
+                || status["seeder"].as_str() == Some("true"),
+            trackers: trackers(&status),
+        }));
+        if let (Some(traffic), Some(previous)) = (controls.traffic, previous_bytes) {
+            traffic.observe_download(bytes.saturating_sub(previous));
+        }
+        previous_bytes = Some(bytes);
+        match status["status"].as_str() {
+            Some("complete") => {
+                let selected: Vec<_> = files(&status, &payload)?
+                    .into_iter()
+                    .filter(|file| file.selected)
+                    .collect();
+                if selected.is_empty() {
+                    return Err("Torrent completed without selected files".into());
+                }
+                let bytes = selected.iter().map(|file| file.size).sum();
+                return Ok(Completed {
+                    files: selected,
+                    bytes,
+                });
+            }
+            Some("paused") => {
+                if status["bittorrent"]["info"]["name"].is_string() {
+                    daemon.call(
+                        "aria2.changeOption",
+                        vec![json!(gid), json!({"select-file": indexes(selection)})],
+                    )?;
+                }
+                daemon.call("aria2.unpause", vec![json!(gid)])?;
+                daemon.call("aria2.saveSession", vec![])?;
+            }
+            Some("error" | "removed") => {
+                return Err(
+                    format!("Torrent transfer failed (code {})", status["errorCode"]).into(),
+                );
+            }
+            _ => {}
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn indexes(selection: &Selection) -> String {
+    selection
+        .files
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{mpsc, Condvar, Mutex};
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn downloads_and_publishes_selected_torrent_file_from_a_local_web_seed() {
+        let root =
+            std::env::temp_dir().join(format!("shelter-test-{}", gtk::glib::uuid_string_random()));
+        private_directory(&root).unwrap();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = server.local_addr().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let body = b"Shelter torrent fixture";
+        let mut checksum = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha1).unwrap();
+        checksum.update(body);
+        let hash = checksum.digest();
+        let seed = format!("http://{address}/fixture.bin");
+        let mut metainfo = format!(
+            "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi16384e6:pieces20:",
+            body.len()
+        )
+        .into_bytes();
+        metainfo.extend(hash);
+        metainfo.extend(format!("e8:url-list{}:{seed}e", seed.len()).into_bytes());
+        let path = root.join("test.torrent");
+        fs::write(&path, metainfo).unwrap();
+        let source = Url::from_file_path(path).unwrap();
+        let policy = Policy::default();
+        let (updates, _receiver) = mpsc::channel();
+        let cancelled = AtomicBool::new(false);
+        let paused = (Mutex::new(false), Condvar::new());
+        let reannounce = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let preview = preview(&source, &policy, &cancelled).unwrap();
+                assert_eq!(preview.title, "fixture.bin");
+                assert_eq!(preview.files[0].size, body.len() as u64);
+                let mut job = crate::direct::Job::new(&source, root.clone(), false, false)
+                    .with_torrent(Selection {
+                        title: preview.title,
+                        metadata: preview.metadata,
+                        files: vec![preview.files[0].index],
+                        sequential: true,
+                        seed_ratio: None,
+                        added_trackers: vec![],
+                        excluded_trackers: vec![],
+                    });
+                let store = root.join("records");
+                job.save(&store).unwrap();
+                let result = crate::direct::download(
+                    &mut job,
+                    &store,
+                    &Default::default(),
+                    false,
+                    &Controls {
+                        cancelled: &cancelled,
+                        paused: &paused,
+                        updates: &updates,
+                        yield_when_paused: true,
+                        traffic: None,
+                        torrent: Some((&policy, &reannounce)),
+                    },
+                )
+                .map_err(|error| error.to_string());
+                if let Ok(path) = &result {
+                    assert!(job.completed_file(path).is_some());
+                    assert_eq!(
+                        job.progress(),
+                        Some((body.len() as u64, Some(body.len() as u64)))
+                    );
+                }
+                result
+            });
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while !worker.is_finished() && Instant::now() < deadline {
+                if let Ok((mut stream, _)) = server.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = [0; 8192];
+                    let received = stream.read(&mut request).unwrap();
+                    let request =
+                        String::from_utf8_lossy(&request[..received]).to_ascii_lowercase();
+                    if request.contains("\r\nrange:") {
+                        write!(
+                            stream,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\n",
+                            body.len() - 1,
+                            body.len()
+                        )
+                        .unwrap();
+                    } else {
+                        write!(stream, "HTTP/1.1 200 OK\r\n").unwrap();
+                    }
+                    write!(
+                        stream,
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(body).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !worker.is_finished() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            worker.join().unwrap()
+        });
+        assert_eq!(fs::read(result.unwrap()).unwrap(), body);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

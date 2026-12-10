@@ -15,6 +15,19 @@ Shelter resumes media fragments when the source and yt-dlp support it.
 Media files are published from a private staging directory using the same
 destination conflict handling as direct downloads.
 
+**Añadir torrent o magnet…** previews the contents of a local `.torrent`,
+a torrent URL, or a magnet. Choose files, sequential mode, and which trackers
+to use before queuing. The active torrent's row menu shows trackers and can
+reannounce. The desktop entry advertises torrent files and magnet links.
+Shelter runs one torrent at a time alongside HTTP and media downloads. Pause
+and cancel preserve private engine state for a later retry. After completion,
+Shelter publishes the selected files without overwriting existing files.
+
+Torrent downloads use the patched `aria2-next` engine documented in
+`Vendor/TorrentRuntime/README.md`. Install a build for the host platform
+in Shelter’s PATH. The macOS binaries already in the repository can be used
+for local development. Linux installations require a separate Linux build.
+
 Pause closes the current stream when the worker can stop reading and frees
 a slot in the queue. When Shelter reopens, waiting jobs without custom headers
 can start automatically. Previously active downloads appear paused. Use

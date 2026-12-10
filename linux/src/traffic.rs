@@ -80,6 +80,14 @@ impl Meter {
         self.received.load(Ordering::Relaxed)
     }
 
+    pub fn rate(&self) -> u64 {
+        self.budget.lock().unwrap().rate
+    }
+
+    pub fn observe_download(&self, bytes: u64) {
+        self.received.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     pub fn account<E>(&self, bytes: usize, check: impl Fn() -> Result<(), E>) -> Result<(), E> {
         self.received.fetch_add(bytes as u64, Ordering::Relaxed);
         let mut remaining = bytes as f64;

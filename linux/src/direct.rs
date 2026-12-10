@@ -1,4 +1,4 @@
-use crate::{download_name, media, request_with_retry, safe_filename, Update};
+use crate::{download_name, media, request_with_retry, safe_filename, torrent, Update};
 use reqwest::blocking::Response;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE,
@@ -42,6 +42,10 @@ pub struct Job {
     media: Option<media::Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    torrent: Option<torrent::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    torrent_output: Option<TorrentOutput>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -52,11 +56,13 @@ pub struct Recipe {
     parallel: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media: Option<media::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    torrent: Option<torrent::Selection>,
 }
 
 impl Recipe {
-    pub fn is_media(&self) -> bool {
-        self.media.is_some()
+    pub fn kind_label(&self) -> &'static str {
+        kind_label(&self.source, self.media.is_some(), self.torrent.is_some())
     }
 
     pub fn source(&self) -> &str {
@@ -75,7 +81,7 @@ impl Recipe {
             )
         };
         let url = Url::parse(&self.source).map_err(|_| invalid())?;
-        if !matches!(url.scheme(), "http" | "https") || !self.directory.is_absolute() {
+        if !valid_source(&url, self.torrent.as_ref()) || !self.directory.is_absolute() {
             return Err(invalid());
         }
         let mut job = Job::new(
@@ -85,7 +91,27 @@ impl Recipe {
             self.parallel,
         );
         job.media.clone_from(&self.media);
+        job.torrent.clone_from(&self.torrent);
         Ok(job)
+    }
+}
+
+fn valid_source(url: &Url, torrent: Option<&torrent::Selection>) -> bool {
+    torrent.map_or_else(
+        || matches!(url.scheme(), "http" | "https"),
+        |torrent| torrent.accepts(url),
+    )
+}
+
+fn kind_label(source: &str, media: bool, torrent: bool) -> &'static str {
+    if torrent {
+        "Torrent"
+    } else if media {
+        "Video y audio"
+    } else if Url::parse(source).is_ok_and(|url| crate::mediafire::share(&url).is_some()) {
+        "MediaFire"
+    } else {
+        "Descarga directa"
     }
 }
 
@@ -145,6 +171,27 @@ struct Transfer {
 struct Publication {
     name: String,
     length: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct TorrentOutput {
+    original_name: String,
+    name: String,
+    bytes: u64,
+    device: u64,
+    inode: u64,
+    directory: bool,
+}
+
+impl TorrentOutput {
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        (if self.directory {
+            meta.is_dir()
+        } else {
+            meta.is_file() && meta.len() == self.bytes
+        }) && meta.dev() == self.device
+            && meta.ino() == self.inode
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -253,6 +300,8 @@ impl Job {
             started_at: None,
             media: None,
             media_output: None,
+            torrent: None,
+            torrent_output: None,
         }
     }
 
@@ -265,8 +314,17 @@ impl Job {
         self
     }
 
-    pub fn media(&self) -> Option<&media::Selection> {
-        self.media.as_ref()
+    pub fn kind_label(&self) -> &'static str {
+        kind_label(&self.source, self.media.is_some(), self.is_torrent())
+    }
+
+    pub fn with_torrent(mut self, selection: torrent::Selection) -> Self {
+        self.torrent = Some(selection);
+        self
+    }
+
+    pub fn is_torrent(&self) -> bool {
+        self.torrent.is_some()
     }
 
     pub fn recipe(&self) -> Recipe {
@@ -276,6 +334,7 @@ impl Job {
             needs_headers: self.needs_headers,
             parallel: self.parallel,
             media: self.media.clone(),
+            torrent: self.torrent.clone(),
         }
     }
 
@@ -284,12 +343,16 @@ impl Job {
             .as_ref()
             .map(|transfer| transfer.name.clone())
             .or_else(|| self.media.as_ref().map(|media| media.title.clone()))
+            .or_else(|| self.torrent.as_ref().map(|torrent| torrent.title.clone()))
             .unwrap_or_else(|| {
                 download_name(&Url::parse(&self.source).expect("validated source"), None)
             })
     }
 
     pub fn progress(&self) -> Option<(u64, Option<u64>)> {
+        if let Some(output) = &self.torrent_output {
+            return Some((output.bytes, Some(output.bytes)));
+        }
         let transfer = self.transfer.as_ref()?;
         (transfer.committed > 0).then_some((transfer.committed, transfer.total))
     }
@@ -310,6 +373,10 @@ impl Job {
 
     fn media_directory(&self) -> PathBuf {
         self.directory.join(format!(".shelter-media-{}", self.id))
+    }
+
+    fn torrent_directory(&self) -> PathBuf {
+        self.directory.join(format!(".shelter-torrent-{}", self.id))
     }
 
     fn record(&self, store: &Path) -> PathBuf {
@@ -347,6 +414,22 @@ impl Job {
     }
 
     pub fn completed_file(&self, path: &Path) -> Option<OwnedFile> {
+        if let Some(output) = &self.torrent_output {
+            let meta = path.symlink_metadata().ok()?;
+            if output.directory
+                || path != self.directory.join(&output.name)
+                || !output.matches(&meta)
+            {
+                return None;
+            }
+            return Some(OwnedFile {
+                path: path.to_owned(),
+                device: meta.dev(),
+                inode: meta.ino(),
+                length: meta.len(),
+                modified: (meta.mtime(), meta.mtime_nsec()),
+            });
+        }
         let publication = self.publication.as_ref()?;
         if path != self.directory.join(&publication.name) {
             return None;
@@ -370,11 +453,10 @@ impl Job {
             let record = Self::load(&self.record(store))?;
             record.trash_payload()?;
             if record.media.is_some() {
-                match fs::remove_dir_all(record.media_directory()) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+                trash_staging(&record.media_directory())?;
+            }
+            if record.torrent.is_some() {
+                trash_staging(&record.torrent_directory())?;
             }
         }
         fs::remove_file(self.record(store))?;
@@ -436,7 +518,12 @@ impl Job {
             || job.media_output.as_ref().is_some_and(|name| {
                 !safe_filename(name) || job.media.is_none() || job.publication.is_none()
             })
-            || !Url::parse(&job.source).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            || !Url::parse(&job.source).is_ok_and(|url| valid_source(&url, job.torrent.as_ref()))
+            || job.torrent_output.as_ref().is_some_and(|output| {
+                job.torrent.is_none()
+                    || !safe_filename(&output.original_name)
+                    || !safe_filename(&output.name)
+            })
             || job
                 .transfer
                 .as_ref()
@@ -461,6 +548,20 @@ impl Job {
     }
 }
 
+fn trash_staging(path: &Path) -> io::Result<()> {
+    use gtk::gio::{self, prelude::FileExt};
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => gio::File::for_path(path)
+            .trash(gio::Cancellable::NONE)
+            .map_err(io::Error::other),
+        Ok(_) => Err(io::Error::other(
+            "The staging directory was replaced; it was kept",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn store_path() -> PathBuf {
     gtk::glib::user_data_dir().join("shelter").join("transfers")
 }
@@ -471,6 +572,7 @@ pub struct Controls<'a> {
     pub updates: &'a Sender<Update>,
     pub yield_when_paused: bool,
     pub traffic: Option<&'a crate::traffic::Meter>,
+    pub torrent: Option<(&'a torrent::Policy, &'a AtomicBool)>,
 }
 
 impl Controls<'_> {
@@ -523,7 +625,9 @@ pub fn download(
     if job.failure.take().is_some() {
         job.save(store)?;
     }
-    let result = if let Some(selection) = job.media.clone() {
+    let result = if let Some(selection) = job.torrent.clone() {
+        download_torrent(job, store, keep_both, controls, &selection)
+    } else if let Some(selection) = job.media.clone() {
         download_media(job, store, keep_both, controls, &selection)
     } else {
         run_attempts(job, store, headers, keep_both, controls)
@@ -542,6 +646,140 @@ pub fn download(
         }
     }
     result
+}
+
+fn download_torrent(
+    job: &mut Job,
+    store: &Path,
+    keep_both: bool,
+    controls: &Controls<'_>,
+    selection: &torrent::Selection,
+) -> Result<PathBuf> {
+    controls.check_stream()?;
+    let root = job.torrent_directory();
+    let assembled = root.join("ready");
+    if job.torrent_output.is_none() {
+        let (policy, requests) = controls
+            .torrent
+            .ok_or("Torrent engine settings unavailable")?;
+        let gid: String = job
+            .id
+            .chars()
+            .filter(|character| *character != '-')
+            .take(16)
+            .collect();
+        let result = torrent::download(
+            &Url::parse(&job.source)?,
+            selection,
+            &root,
+            &gid,
+            controls,
+            policy,
+            requests,
+        )?;
+        let payload = root.join("payload");
+        let directory = result.files.len() > 1;
+        let first = &result.files[0].path;
+        let shared_root = directory
+            .then(|| first.iter().next().unwrap())
+            .filter(|component| {
+                result.files.iter().all(|file| {
+                    file.path.components().count() > 1 && file.path.starts_with(component)
+                })
+            });
+        let name = if let Some(component) = shared_root {
+            component.to_str().unwrap()
+        } else if directory {
+            if safe_filename(&selection.title) {
+                &selection.title
+            } else {
+                "Torrent"
+            }
+        } else {
+            first.file_name().unwrap().to_str().unwrap()
+        };
+        if directory {
+            torrent::private_directory(&assembled)?;
+        }
+        for file in &result.files {
+            let source = payload.join(&file.path);
+            if source.canonicalize()? != payload.canonicalize()?.join(&file.path) {
+                return Err("Torrent file points outside its staging directory".into());
+            }
+            let meta = source.symlink_metadata()?;
+            if !meta.is_file() || meta.len() != file.size {
+                return Err("A selected torrent file is missing or incomplete".into());
+            }
+            let target = if directory {
+                assembled.join(
+                    shared_root
+                        .and_then(|component| file.path.strip_prefix(component).ok())
+                        .unwrap_or(&file.path),
+                )
+            } else {
+                assembled.clone()
+            };
+            fs::create_dir_all(target.parent().unwrap())?;
+            match fs::hard_link(&source, &target) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        && target.symlink_metadata().is_ok_and(|target| {
+                            target.dev() == meta.dev() && target.ino() == meta.ino()
+                        }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let meta = assembled.symlink_metadata()?;
+        job.torrent_output = Some(TorrentOutput {
+            original_name: name.into(),
+            name: name.into(),
+            bytes: result.bytes,
+            device: meta.dev(),
+            inode: meta.ino(),
+            directory,
+        });
+        job.save(store)?;
+    }
+    let output = job.torrent_output.clone().unwrap();
+    let recorded = job.directory.join(&output.name);
+    if recorded
+        .symlink_metadata()
+        .is_ok_and(|meta| output.matches(&meta))
+    {
+        let _ = fs::remove_dir_all(&root);
+        return Ok(recorded);
+    }
+    if !assembled
+        .symlink_metadata()
+        .is_ok_and(|meta| output.matches(&meta))
+    {
+        return Err("The completed torrent was changed before publication".into());
+    }
+    for number in 0.. {
+        let name = if number == 0 {
+            output.original_name.clone()
+        } else {
+            numbered_name(&output.original_name, number)
+        };
+        let destination = job.directory.join(&name);
+        job.torrent_output.as_mut().unwrap().name.clone_from(&name);
+        job.save(store)?;
+        match move_exclusive(&assembled, &destination) {
+            Ok(()) => {
+                File::open(&job.directory)?.sync_all()?;
+                let _ = fs::remove_dir_all(&root);
+                return Ok(destination);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !keep_both {
+                    return Err(Conflict(name).into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
 }
 
 fn download_media(
