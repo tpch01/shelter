@@ -5,6 +5,8 @@ mod history;
 mod media;
 mod media_dialog;
 mod mediafire;
+mod network;
+mod network_dialog;
 mod queue;
 mod tags;
 mod torrent;
@@ -86,10 +88,18 @@ fn build_ui(app: &adw::Application) {
     let list = &library.list;
     let add = &library.add;
     let queue = queue::Queue::new(&library);
+    window.connect_close_request(glib::clone!(
+        #[weak]
+        queue,
+        #[upgrade_or]
+        glib::Propagation::Proceed,
+        move |window| queue.close_when_idle(window)
+    ));
     queue.load_tags();
     queue.restore();
     queue.attach_header(&library);
     queue.attach_details(&library);
+    queue.watch_torrents();
     library.sidebar_header.pack_end(&queue.actions());
     ui::action(
         &window,
@@ -147,6 +157,16 @@ fn build_ui(app: &adw::Application) {
         ),
     );
     let open_torrent = gtk::gio::SimpleAction::new("open-torrent", Some(glib::VariantTy::STRING));
+    ui::action(
+        &window,
+        "network",
+        &[],
+        glib::clone!(
+            #[weak]
+            queue,
+            move || network_dialog::show(&queue)
+        ),
+    );
     open_torrent.connect_activate(glib::clone!(
         #[weak]
         queue,
@@ -190,11 +210,16 @@ fn build_ui(app: &adw::Application) {
             headers_section.set_margin_end(18);
             headers_section.set_margin_bottom(12);
             dialog.content_area().append(&headers_section);
-            let connections = gtk::CheckButton::with_label("Use two connections when supported");
-            connections.set_margin_start(18);
-            connections.set_margin_end(18);
-            connections.set_margin_bottom(12);
-            dialog.content_area().append(&connections);
+            let connection_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            connection_row.set_margin_start(18);
+            connection_row.set_margin_end(18);
+            connection_row.set_margin_bottom(12);
+            let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
+            connections.set_value(f64::from(queue.download_connections()));
+            ui::accessible_label(&connections, "Connections when supported");
+            connection_row.append(&gtk::Label::new(Some("Connections when supported")));
+            connection_row.append(&connections);
+            dialog.content_area().append(&connection_row);
             let start_paused = gtk::CheckButton::with_label("Add paused");
             start_paused.set_active(!queue.starts_automatically());
             start_paused.set_margin_start(18);
@@ -255,7 +280,7 @@ fn build_ui(app: &adw::Application) {
                                         &gtk::gio::File::for_path(folder),
                                     ));
                                 }
-                                let parallel = connections.is_active();
+                                let connections = connections.value_as_int() as u8;
                                 let paused = start_paused.is_active();
                                 chooser.connect_response(glib::clone!(
                                     #[weak]
@@ -266,9 +291,10 @@ fn build_ui(app: &adw::Application) {
                                                 chooser.file().and_then(|file| file.path())
                                             {
                                                 if let Some(mediafire::Share::Folder(key)) = mediafire::share(&url) {
-                                                    select_mediafire_files(key.to_owned(), folder, parallel, paused, &queue);
+                                                    select_mediafire_files(key.to_owned(), folder, connections, paused, &queue);
                                                 } else {
-                                                    let job = direct::Job::new(&url, folder, !parsed_headers.is_empty(), parallel);
+                                                    let job = direct::Job::new(&url, folder, !parsed_headers.is_empty(), false)
+                                                        .with_connections(connections);
                                                     queue.add(job, parsed_headers.clone(), paused);
                                                 }
                                             }
@@ -327,12 +353,23 @@ enum Update {
 fn select_mediafire_files(
     key: String,
     folder: PathBuf,
-    parallel: bool,
+    connections: u8,
     paused: bool,
     queue: &std::rc::Rc<queue::Queue>,
 ) {
     let Some(window) = queue.parent() else {
         return;
+    };
+    let proxy = match queue.network().and_then(|settings| settings.proxy_url()) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            report_error(
+                &window,
+                "Could not load network preferences",
+                &error.to_string(),
+            );
+            return;
+        }
     };
     let dialog = gtk::Dialog::builder()
         .title("MediaFire Folder")
@@ -364,7 +401,8 @@ fn select_mediafire_files(
     let worker_cancelled = cancelled.clone();
     std::thread::spawn(move || {
         let _ = send.send(
-            mediafire::list_folder(&key, &worker_cancelled).map_err(|error| error.to_string()),
+            mediafire::list_folder(&key, &worker_cancelled, proxy.as_ref())
+                .map_err(|error| error.to_string()),
         );
     });
     glib::timeout_add_local(
@@ -427,12 +465,9 @@ fn select_mediafire_files(
                                 if response == gtk::ResponseType::Accept {
                                     for (choice, url) in &files_with_choices {
                                         if choice.is_active() {
-                                            let job = direct::Job::new(
-                                                url,
-                                                folder.clone(),
-                                                false,
-                                                parallel,
-                                            );
+                                            let job =
+                                                direct::Job::new(url, folder.clone(), false, false)
+                                                    .with_connections(connections);
                                             queue.add(job, Default::default(), paused);
                                         }
                                     }
@@ -485,11 +520,13 @@ fn request_with_retry(
     url: &url::Url,
     headers: &reqwest::header::HeaderMap,
     cancelled: &AtomicBool,
+    proxy: Option<&url::Url>,
+    interface: Option<&str>,
 ) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
     let restrict_redirects = headers
         .keys()
         .any(|name| !matches!(name.as_str(), "range" | "if-range"));
-    let client = reqwest::blocking::Client::builder()
+    let mut client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
@@ -506,8 +543,16 @@ fn request_with_retry(
                 }
             }
             attempt.follow()
-        }))
-        .build()?;
+        }));
+    if let Some(proxy) = proxy {
+        client =
+            client.proxy(reqwest::Proxy::all(proxy.as_str()).map_err(|error| error.without_url())?);
+    }
+    if let Some(interface) = interface {
+        network::interface_addresses(interface)?;
+        client = client.interface(interface);
+    }
+    let client = client.build()?;
     for attempt in 0..3 {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Download cancelled".into());
@@ -650,6 +695,7 @@ mod tests {
                 yield_when_paused: false,
                 traffic: None,
                 torrent: None,
+                proxy: None,
             },
         )
     }
@@ -741,6 +787,7 @@ mod tests {
             yield_when_paused: false,
             traffic: None,
             torrent: None,
+            proxy: None,
         };
         assert!(direct::download(&mut job, &store, &Default::default(), false, &controls).is_err());
         drop(job);
@@ -791,6 +838,7 @@ mod tests {
             yield_when_paused: false,
             traffic: None,
             torrent: None,
+            proxy: None,
         };
         assert!(
             direct::download(&mut job, &store, &Default::default(), false, &controls)
@@ -895,6 +943,7 @@ mod tests {
             yield_when_paused: false,
             traffic: Some(&meter),
             torrent: None,
+            proxy: None,
         };
         let result = direct::download(&mut job, &store, &Default::default(), false, &controls);
         worker.join().unwrap();
@@ -1049,7 +1098,7 @@ mod tests {
         });
         let url = url::Url::parse(&format!("http://{address}/file")).unwrap();
         let headers = parse_request_headers("X-Secret: example").unwrap();
-        assert!(request_with_retry(&url, &headers, &AtomicBool::new(false)).is_err());
+        assert!(request_with_retry(&url, &headers, &AtomicBool::new(false), None, None).is_err());
         server.join().unwrap();
     }
 
@@ -1234,6 +1283,8 @@ mod tests {
             &url,
             &reqwest::header::HeaderMap::new(),
             &AtomicBool::new(false),
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);

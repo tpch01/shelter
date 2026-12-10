@@ -37,13 +37,17 @@ fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-pub fn resolve_file(source: &Url, cancelled: &AtomicBool) -> Result<(Url, Option<String>)> {
+pub fn resolve_file(
+    source: &Url,
+    cancelled: &AtomicBool,
+    proxy: Option<&Url>,
+) -> Result<(Url, Option<String>)> {
     let mut secure_url = source.clone();
     secure_url
         .set_scheme("https")
         .map_err(|_| "Invalid MediaFire share URL")?;
     secure_url.set_fragment(None);
-    let html = document(&secure_url, cancelled)?;
+    let html = document(&secure_url, cancelled, proxy)?;
     let url = download_button(&html)?
         .ok_or("MediaFire did not expose a public download. Open the share link in your browser to check access.")?;
     let name = url
@@ -59,8 +63,8 @@ pub fn resolve_file(source: &Url, cancelled: &AtomicBool) -> Result<(Url, Option
     Ok((url, name))
 }
 
-fn document(url: &Url, cancelled: &AtomicBool) -> Result<String> {
-    let response = request_with_retry(url, &HeaderMap::new(), cancelled)?;
+fn document(url: &Url, cancelled: &AtomicBool, proxy: Option<&Url>) -> Result<String> {
+    let response = request_with_retry(url, &HeaderMap::new(), cancelled, proxy, None)?;
     // File landing pages and folder results are metadata, not download payloads.
     const MAX_METADATA: u64 = 8 * 1024 * 1024;
     let mut text = String::new();
@@ -165,7 +169,11 @@ struct Subfolder {
     folderkey: String,
 }
 
-pub fn list_folder(root: &str, cancelled: &AtomicBool) -> Result<Vec<(String, Url)>> {
+pub fn list_folder(
+    root: &str,
+    cancelled: &AtomicBool,
+    proxy: Option<&Url>,
+) -> Result<Vec<(String, Url)>> {
     enumerate(root, |key, kind, chunk| {
         let mut url = Url::parse("https://www.mediafire.com/api/1.5/folder/get_content.php")?;
         url.query_pairs_mut()
@@ -173,7 +181,7 @@ pub fn list_folder(root: &str, cancelled: &AtomicBool) -> Result<Vec<(String, Ur
             .append_pair("content_type", kind)
             .append_pair("chunk", &chunk.to_string())
             .append_pair("response_format", "json");
-        let response: FolderResult = serde_json::from_str(&document(&url, cancelled)?)?;
+        let response: FolderResult = serde_json::from_str(&document(&url, cancelled, proxy)?)?;
         response
             .response
             .folder_content

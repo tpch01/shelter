@@ -1,12 +1,15 @@
-use crate::{direct::Controls, engine::Process, request_with_retry, safe_filename, Update};
+use crate::{
+    direct::Controls, engine::Process, network, request_with_retry, safe_filename, Update,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +29,8 @@ pub struct Selection {
     pub seed_ratio: Option<f64>,
     pub added_trackers: Vec<String>,
     pub excluded_trackers: Vec<String>,
+    #[serde(default)]
+    pub tracker_urls: Vec<String>,
 }
 
 pub struct Preview {
@@ -72,9 +77,23 @@ pub struct Policy {
     pub uploads: bool,
     pub port: u16,
     pub upload_rate: u64,
-    pub proxy: Option<String>,
+    pub proxy: Option<Url>,
     pub interface: Option<String>,
-    pub blocklist: Vec<String>,
+    pub blocklist: PathBuf,
+}
+
+impl Policy {
+    pub fn from_settings(settings: &network::Settings, proxy: Option<Url>) -> Self {
+        Self {
+            uploads: settings.torrent_uploads,
+            port: settings.torrent_port,
+            upload_rate: u64::from(settings.torrent_upload_kib) * 1024,
+            proxy,
+            interface: (!settings.torrent_interface.is_empty())
+                .then(|| settings.torrent_interface.clone()),
+            blocklist: settings.blocklist.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,6 +110,7 @@ struct Daemon {
     client: reqwest::blocking::Client,
     url: String,
     token: String,
+    binding: Option<(String, Vec<IpAddr>)>,
 }
 
 impl Daemon {
@@ -114,12 +134,30 @@ impl Daemon {
             policy.port
         };
         let secret = gtk::glib::uuid_string_random();
+        let config = state.join("runtime.conf");
+        let mut config = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(config)?;
+        use std::io::Write;
+        writeln!(config, "rpc-secret={secret}")?;
+        drop(config);
+        let binding = policy
+            .interface
+            .as_ref()
+            .map(|name| {
+                network::interface_addresses(name).map(|addresses| (name.clone(), addresses))
+            })
+            .transpose()?;
         let session = state.join("session");
         let mut command = Command::new("aria2-next");
         command
             .current_dir(state)
             .args([
-                "--no-conf=true",
+                "--conf-path=runtime.conf",
                 "--enable-rpc=true",
                 "--rpc-listen-all=false",
                 "--bt-enable-lpd=false",
@@ -133,8 +171,9 @@ impl Daemon {
                 "--state-dir=.",
             ])
             .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
             .arg(format!("--rpc-listen-port={port}"))
-            .arg(format!("--rpc-secret={secret}"))
             .arg(format!("--stop-with-process={}", std::process::id()))
             .arg(format!("--listen-port={peer_port}"))
             .arg(format!("--enable-dht={network}"))
@@ -146,9 +185,28 @@ impl Daemon {
             .arg(format!("--max-overall-download-limit={download_rate}"));
         if let Some(interface) = &policy.interface {
             command.arg(format!("--bt-interface={interface}"));
+            command.arg(format!("--interface={interface}"));
         }
         if let Some(proxy) = &policy.proxy {
             command.arg(format!("--bt-proxy={proxy}"));
+            command.arg(format!("--all-proxy={proxy}"));
+        }
+        if !policy.blocklist.as_os_str().is_empty() {
+            let rules = network::read_blocklist(&policy.blocklist)?;
+            let mut blocklist = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(state.join("peer-blocklist"))?;
+            for rule in rules {
+                writeln!(blocklist, "{rule}")?;
+            }
+            command.args([
+                "--bt-peer-blocklist=peer-blocklist",
+                "--bt-blocklist-scope=all",
+            ]);
         }
         if !preview && session.is_file() {
             command.arg("--input-file=session");
@@ -161,14 +219,12 @@ impl Daemon {
                 .build()?,
             url: format!("http://127.0.0.1:{port}/jsonrpc"),
             token: format!("token:{secret}"),
+            binding,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             check()?;
             if daemon.call("aria2.getVersion", vec![]).is_ok() {
-                if !policy.blocklist.is_empty() {
-                    daemon.call("aria2.setBtPeerBlocklist", vec![json!(policy.blocklist)])?;
-                }
                 return Ok(daemon);
             }
             if daemon.process.status()?.is_some() || Instant::now() >= deadline {
@@ -218,6 +274,22 @@ impl Daemon {
     fn status(&self, gid: &str) -> Result<Value> {
         self.call("aria2.tellStatus", vec![json!(gid)])
     }
+
+    fn check_binding(&self) -> Result<()> {
+        if let Some((name, expected)) = &self.binding {
+            if network::interface_addresses(name)
+                .as_ref()
+                .is_ok_and(|addresses| addresses == expected)
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "Torrent stopped because interface {name} changed or disconnected"
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 pub fn private_directory(path: &Path) -> io::Result<()> {
@@ -243,6 +315,8 @@ pub fn preview(source: &Url, policy: &Policy, cancelled: &AtomicBool) -> Result<
             source,
             &Default::default(),
             cancelled,
+            policy.proxy.as_ref(),
+            policy.interface.as_deref(),
         )?)?)
     } else if is_magnet(source) {
         None
@@ -309,6 +383,7 @@ fn preview_in(
     )?;
     loop {
         check()?;
+        daemon.check_binding()?;
         let status = daemon.status(&gid)?;
         match status["status"].as_str() {
             Some("paused") => {
@@ -376,7 +451,7 @@ pub fn tracker_url(text: &str) -> Option<String> {
     (matches!(url.scheme(), "http" | "https" | "udp")
         && url.host_str().is_some()
         && !text.contains(','))
-    .then(|| url.to_string())
+    .then(|| text.to_owned())
 }
 
 pub struct Completed {
@@ -397,11 +472,21 @@ pub fn download(
     private_directory(root)?;
     let payload = root.join("payload");
     private_directory(&payload)?;
-    let mut rate = controls.traffic.map_or(0, crate::traffic::Meter::rate);
+    let mut rate = controls
+        .traffic
+        .map_or(0, crate::traffic::Meter::external_rate);
     let daemon = Daemon::start(&root.join("engine"), policy, true, false, rate, &|| {
         controls.check_stream()
     })?;
-    if daemon.status(gid).is_err() {
+    let mut existing = daemon.status(gid).ok();
+    if existing
+        .as_ref()
+        .is_some_and(|status| matches!(status["status"].as_str(), Some("removed" | "error")))
+    {
+        daemon.call("aria2.removeDownloadResult", vec![json!(gid)])?;
+        existing = None;
+    }
+    if existing.is_none() {
         let mut options = json!({
             "dir": payload,
             "gid": gid,
@@ -429,7 +514,10 @@ pub fn download(
             let _ = daemon.call("aria2.saveSession", vec![]);
             return Err(error);
         }
-        let new_rate = controls.traffic.map_or(0, crate::traffic::Meter::rate);
+        daemon.check_binding()?;
+        let new_rate = controls
+            .traffic
+            .map_or(0, crate::traffic::Meter::external_rate);
         if rate != new_rate {
             daemon.call(
                 "aria2.changeGlobalOption",
@@ -472,12 +560,17 @@ pub fn download(
                 });
             }
             Some("paused") => {
+                let mut options = json!({
+                    "bt-tracker": selection.added_trackers.join(","),
+                    "bt-exclude-tracker": selection.excluded_trackers.join(","),
+                });
                 if status["bittorrent"]["info"]["name"].is_string() {
-                    daemon.call(
-                        "aria2.changeOption",
-                        vec![json!(gid), json!({"select-file": indexes(selection)})],
-                    )?;
+                    options["select-file"] = json!(indexes(selection));
                 }
+                if !policy.uploads {
+                    options["seed-time"] = json!("0");
+                }
+                daemon.call("aria2.changeOption", vec![json!(gid), options])?;
                 daemon.call("aria2.unpause", vec![json!(gid)])?;
                 daemon.call("aria2.saveSession", vec![])?;
             }
@@ -509,7 +602,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the patched aria2-next runtime on PATH"]
-    fn downloads_and_publishes_selected_torrent_file_from_a_local_web_seed() {
+    fn pauses_recovers_and_publishes_a_torrent_from_a_local_web_seed() {
         let root =
             std::env::temp_dir().join(format!("shelter-test-{}", gtk::glib::uuid_string_random()));
         private_directory(&root).unwrap();
@@ -531,11 +624,22 @@ mod tests {
         let path = root.join("test.torrent");
         fs::write(&path, metainfo).unwrap();
         let source = Url::from_file_path(path).unwrap();
-        let policy = Policy::default();
-        let (updates, _receiver) = mpsc::channel();
+        #[cfg(target_os = "macos")]
+        let interface = "lo0";
+        #[cfg(target_os = "linux")]
+        let interface = "lo";
+        let blocklist = root.join("blocked.txt");
+        fs::write(&blocklist, "192.0.2.0/24\n2001:db8::/32\n").unwrap();
+        let policy = Policy {
+            interface: Some(interface.into()),
+            blocklist,
+            ..Policy::default()
+        };
+        let (updates, receiver) = mpsc::channel();
         let cancelled = AtomicBool::new(false);
         let paused = (Mutex::new(false), Condvar::new());
         let reannounce = AtomicBool::new(false);
+        let resumed = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let preview = preview(&source, &policy, &cancelled).unwrap();
@@ -550,22 +654,45 @@ mod tests {
                         seed_ratio: None,
                         added_trackers: vec![],
                         excluded_trackers: vec![],
+                        tracker_urls: vec![],
                     });
                 let store = root.join("records");
                 job.save(&store).unwrap();
+                let controls = Controls {
+                    cancelled: &cancelled,
+                    paused: &paused,
+                    updates: &updates,
+                    yield_when_paused: true,
+                    traffic: None,
+                    torrent: Some((&policy, &reannounce)),
+                    proxy: None,
+                };
+                let error = crate::direct::download(
+                    &mut job,
+                    &store,
+                    &Default::default(),
+                    false,
+                    &controls,
+                )
+                .unwrap_err();
+                assert!(crate::direct::paused_error(error.as_ref()), "{error}");
+                let mut job = crate::direct::Job::load_all(&store)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    job.torrent_selection().unwrap().files,
+                    vec![preview.files[0].index]
+                );
+                *paused.0.lock().unwrap() = false;
+                resumed.store(true, Ordering::Relaxed);
                 let result = crate::direct::download(
                     &mut job,
                     &store,
                     &Default::default(),
                     false,
-                    &Controls {
-                        cancelled: &cancelled,
-                        paused: &paused,
-                        updates: &updates,
-                        yield_when_paused: true,
-                        traffic: None,
-                        torrent: Some((&policy, &reannounce)),
-                    },
+                    &controls,
                 )
                 .map_err(|error| error.to_string());
                 if let Ok(path) = &result {
@@ -579,32 +706,44 @@ mod tests {
             });
             let deadline = Instant::now() + Duration::from_secs(25);
             while !worker.is_finished() && Instant::now() < deadline {
-                if let Ok((mut stream, _)) = server.accept() {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = [0; 8192];
-                    let received = stream.read(&mut request).unwrap();
-                    let request =
-                        String::from_utf8_lossy(&request[..received]).to_ascii_lowercase();
-                    if request.contains("\r\nrange:") {
+                if !resumed.load(Ordering::Relaxed)
+                    && receiver
+                        .try_iter()
+                        .any(|update| matches!(update, Update::Torrent(_)))
+                {
+                    *paused.0.lock().unwrap() = true;
+                }
+                if resumed.load(Ordering::Relaxed) {
+                    if let Ok((mut stream, _)) = server.accept() {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut request = [0; 8192];
+                        let received = stream.read(&mut request).unwrap_or_default();
+                        if received == 0 {
+                            continue;
+                        }
+                        let request =
+                            String::from_utf8_lossy(&request[..received]).to_ascii_lowercase();
+                        if request.contains("\r\nrange:") {
+                            write!(
+                                stream,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\n",
+                                body.len() - 1,
+                                body.len()
+                            )
+                            .unwrap();
+                        } else {
+                            write!(stream, "HTTP/1.1 200 OK\r\n").unwrap();
+                        }
                         write!(
                             stream,
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\n",
-                            body.len() - 1,
+                            "Content-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         )
                         .unwrap();
-                    } else {
-                        write!(stream, "HTTP/1.1 200 OK\r\n").unwrap();
+                        let _ = stream.write_all(body);
                     }
-                    write!(
-                        stream,
-                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .unwrap();
-                    stream.write_all(body).unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }

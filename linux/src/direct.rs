@@ -29,6 +29,8 @@ pub struct Job {
     pub directory: PathBuf,
     pub needs_headers: bool,
     pub parallel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connections: Option<u8>,
     transfer: Option<Transfer>,
     publication: Option<Publication>,
     pub failure: Option<Failure>,
@@ -54,6 +56,8 @@ pub struct Recipe {
     directory: PathBuf,
     needs_headers: bool,
     parallel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connections: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media: Option<media::Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +96,7 @@ impl Recipe {
         );
         job.media.clone_from(&self.media);
         job.torrent.clone_from(&self.torrent);
+        job.connections = self.connections;
         Ok(job)
     }
 }
@@ -292,6 +297,7 @@ impl Job {
             directory,
             needs_headers,
             parallel,
+            connections: None,
             transfer: None,
             publication: None,
             failure: None,
@@ -314,6 +320,17 @@ impl Job {
         self
     }
 
+    pub fn with_connections(mut self, count: u8) -> Self {
+        self.connections = Some(count.clamp(1, 8));
+        self
+    }
+
+    fn connections(&self) -> u8 {
+        self.connections
+            .unwrap_or(if self.parallel { 2 } else { 1 })
+            .clamp(1, 8)
+    }
+
     pub fn kind_label(&self) -> &'static str {
         kind_label(&self.source, self.media.is_some(), self.is_torrent())
     }
@@ -327,12 +344,28 @@ impl Job {
         self.torrent.is_some()
     }
 
+    pub fn torrent_selection(&self) -> Option<&torrent::Selection> {
+        self.torrent.as_ref()
+    }
+
+    pub fn set_torrent_trackers(&mut self, added: Vec<String>, excluded: Vec<String>) {
+        if let Some(torrent) = &mut self.torrent {
+            torrent.added_trackers = added;
+            torrent.excluded_trackers = excluded;
+        }
+    }
+
+    pub fn uses_external_engine(&self) -> bool {
+        self.is_torrent() || self.media.is_some()
+    }
+
     pub fn recipe(&self) -> Recipe {
         Recipe {
             source: self.source.clone(),
             directory: self.directory.clone(),
             needs_headers: self.needs_headers,
             parallel: self.parallel,
+            connections: self.connections,
             media: self.media.clone(),
             torrent: self.torrent.clone(),
         }
@@ -573,6 +606,7 @@ pub struct Controls<'a> {
     pub yield_when_paused: bool,
     pub traffic: Option<&'a crate::traffic::Meter>,
     pub torrent: Option<(&'a torrent::Policy, &'a AtomicBool)>,
+    pub proxy: Option<&'a Url>,
 }
 
 impl Controls<'_> {
@@ -899,7 +933,7 @@ fn download_attempt(
                 (Some(total), Some(etag)) if bytes > 0 && bytes < total => match range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
-                    controls.cancelled,
+                    controls,
                     etag,
                     bytes,
                     total - 1,
@@ -927,11 +961,12 @@ fn download_attempt(
         (response, file)
     } else {
         let (resolved, mediafire_name) = if is_mediafire {
-            crate::mediafire::resolve_file(&source, controls.cancelled)?
+            crate::mediafire::resolve_file(&source, controls.cancelled, controls.proxy)?
         } else {
             (source, None)
         };
-        let response = request_with_retry(&resolved, headers, controls.cancelled)?;
+        let response =
+            request_with_retry(&resolved, headers, controls.cancelled, controls.proxy, None)?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(format!(
                 "Unexpected HTTP status for a full download: {}",
@@ -995,7 +1030,7 @@ fn download_attempt(
     let transfer = job.transfer.clone().unwrap();
     let _ = controls.updates.send(Update::Name(transfer.name.clone()));
     file.seek(SeekFrom::Start(bytes))?;
-    let result = if job.parallel && supports_parallel(&response, &transfer, bytes) {
+    let result = if job.connections() > 1 && supports_parallel(&response, &transfer, bytes) {
         drop(response);
         parallel_stream(
             job, store, &transfer, headers, controls, &mut file, &mut bytes,
@@ -1063,19 +1098,12 @@ fn parallel_stream(
     while *bytes < total {
         controls.wait()?;
         let start = *bytes;
-        let middle = start.saturating_add(CHECKPOINT).min(total);
-        let end = middle.saturating_add(CHECKPOINT).min(total);
+        let end = start
+            .saturating_add(CHECKPOINT * u64::from(job.connections()))
+            .min(total);
         let read_chunk = |start: u64, end: u64| -> Result<Vec<u8>> {
-            let response = range_response(
-                &url,
-                headers,
-                controls.cancelled,
-                etag,
-                start,
-                end - 1,
-                total,
-            )?
-            .ok_or("Server did not return the requested segment")?;
+            let response = range_response(&url, headers, controls, etag, start, end - 1, total)?
+                .ok_or("Server did not return the requested segment")?;
             let mut data = Vec::with_capacity((end - start) as usize);
             let mut response = response.take(end - start + 1);
             let mut buffer = [0; 64 * 1024];
@@ -1097,15 +1125,24 @@ fn parallel_stream(
         };
         // Keep memory bounded and only checkpoint contiguous batches.
         let chunks = std::thread::scope(|scope| {
-            let second = (middle < end).then(|| scope.spawn(|| read_chunk(middle, end).ok()));
-            let first = read_chunk(start, middle).ok();
-            let second = second.map_or(Some(Vec::new()), |worker| worker.join().ok().flatten());
-            first.zip(second)
+            let workers: Vec<_> = (start..end)
+                .step_by(CHECKPOINT as usize)
+                .map(|offset| {
+                    let next = offset.saturating_add(CHECKPOINT).min(end);
+                    let read_chunk = &read_chunk;
+                    scope.spawn(move || read_chunk(offset, next).ok())
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().ok().flatten())
+                .collect::<Option<Vec<_>>>()
         });
-        let Some((first, second)) = chunks else {
+        let Some(chunks) = chunks else {
             controls.wait()?;
             let response = if start == 0 {
-                let response = request_with_retry(&url, headers, controls.cancelled)?;
+                let response =
+                    request_with_retry(&url, headers, controls.cancelled, controls.proxy, None)?;
                 if response.url() != &url
                     || response.status() != reqwest::StatusCode::OK
                     || strong_etag(&response).as_deref() != Some(etag)
@@ -1115,22 +1152,15 @@ fn parallel_stream(
                 }
                 response
             } else {
-                range_response(
-                    &url,
-                    headers,
-                    controls.cancelled,
-                    etag,
-                    start,
-                    total - 1,
-                    total,
-                )?
-                .ok_or("Server did not provide a safe matching range after a segment failed")?
+                range_response(&url, headers, controls, etag, start, total - 1, total)?
+                    .ok_or("Server did not provide a safe matching range after a segment failed")?
             };
             return stream(job, store, headers, controls, response, file, bytes);
         };
         controls.wait()?;
-        file.write_all(&first)?;
-        file.write_all(&second)?;
+        for chunk in chunks {
+            file.write_all(&chunk)?;
+        }
         *bytes = end;
         job.checkpoint(store, file, *bytes)?;
         controls.progress(*bytes, Some(total));
@@ -1239,7 +1269,7 @@ fn stream(
                 response = range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
-                    controls.cancelled,
+                    controls,
                     etag,
                     *bytes,
                     total - 1,
@@ -1273,7 +1303,7 @@ fn strong_etag(response: &Response) -> Option<String> {
 fn range_response(
     url: &Url,
     headers: &HeaderMap,
-    cancelled: &AtomicBool,
+    controls: &Controls<'_>,
     etag: &str,
     start: u64,
     end: u64,
@@ -1282,7 +1312,8 @@ fn range_response(
     let mut headers = headers.clone();
     headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
     headers.insert(IF_RANGE, HeaderValue::from_str(etag)?);
-    let response = match request_with_retry(url, &headers, cancelled) {
+    let response = match request_with_retry(url, &headers, controls.cancelled, controls.proxy, None)
+    {
         Err(error)
             if error
                 .downcast_ref::<crate::HttpStatus>()
