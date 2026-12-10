@@ -4,9 +4,9 @@ use crate::{network_dialog, queue::Queue};
 use adw::prelude::*;
 use gtk::glib;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+pub use shelter::local::write_private;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -68,23 +68,6 @@ impl Settings {
             glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir)
         }
     }
-}
-
-pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().expect("Shelter data directory");
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(temporary, path)?;
-    File::open(parent)?.sync_all()
 }
 
 #[cfg(target_os = "linux")]
@@ -198,6 +181,7 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
         page.add(group);
     }
     dialog.add(&page);
+    add_browser_page(dialog);
     save.connect_clicked(glib::clone!(
         #[weak]
         queue,
@@ -250,4 +234,49 @@ fn toggle(group: &adw::PreferencesGroup, title: &str, active: bool) -> gtk::Swit
     row.set_activatable_widget(Some(&toggle));
     group.add(&row);
     toggle
+}
+
+fn add_browser_page(dialog: &adw::PreferencesWindow) {
+    use shelter::browser::{Browser, PROGRAM};
+    let page = adw::PreferencesPage::builder()
+        .title("Browsers")
+        .icon_name("web-browser-symbolic")
+        .build();
+    let group = adw::PreferencesGroup::builder()
+        .title("Browser connection")
+        .description(
+            "Load the Shelter Downloads extension in your browser, then register its connection.",
+        )
+        .build();
+    let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    for browser in [Browser::Firefox, Browser::Chromium, Browser::Chrome] {
+        let row = adw::ActionRow::builder().title(browser.label()).build();
+        let register = gtk::Button::with_label("Register");
+        register.set_valign(gtk::Align::Center);
+        row.add_suffix(&register);
+        row.set_activatable_widget(Some(&register));
+        group.add(&row);
+        register.connect_clicked(glib::clone!(
+            #[weak]
+            feedback,
+            move |_| {
+                let result = shelter::local::current_executable_sibling(PROGRAM)
+                    .and_then(|path| browser.install(&path));
+                match result {
+                    Ok(_) => {
+                        feedback.remove_css_class("error");
+                        feedback
+                            .set_text(&format!("Connection registered for {}.", browser.label()));
+                    }
+                    Err(error) => {
+                        feedback.add_css_class("error");
+                        feedback.set_text(&error.to_string());
+                    }
+                }
+            }
+        ));
+    }
+    group.add(&feedback);
+    page.add(&group);
+    dialog.add(&page);
 }

@@ -2,6 +2,7 @@ use adw::prelude::*;
 mod direct;
 mod engine;
 mod history;
+mod import;
 mod media;
 mod media_dialog;
 mod mediafire;
@@ -55,7 +56,7 @@ fn main() -> glib::ExitCode {
             for file in files {
                 let _ = gtk::prelude::WidgetExt::activate_action(
                     &window,
-                    "win.open-torrent",
+                    "win.open-input",
                     Some(&file.uri().to_variant()),
                 );
             }
@@ -165,7 +166,17 @@ fn build_ui(app: &adw::Application) {
             move || torrent_dialog::show(&queue, None)
         ),
     );
-    let open_torrent = gtk::gio::SimpleAction::new("open-torrent", Some(glib::VariantTy::STRING));
+    let open_input = gtk::gio::SimpleAction::new("open-input", Some(glib::VariantTy::STRING));
+    ui::action(
+        &window,
+        "import-links",
+        &["<Primary><Shift>n"],
+        glib::clone!(
+            #[weak]
+            queue,
+            move || import::show(&queue, "")
+        ),
+    );
     ui::action(
         &window,
         "network",
@@ -176,12 +187,16 @@ fn build_ui(app: &adw::Application) {
             move || network_dialog::show(&queue)
         ),
     );
-    open_torrent.connect_activate(glib::clone!(
+    open_input.connect_activate(glib::clone!(
         #[weak]
         queue,
-        move |_, uri| torrent_dialog::show(&queue, uri.and_then(glib::Variant::str))
+        move |_, uri| {
+            if let Some(uri) = uri.and_then(glib::Variant::str) {
+                import::open(&queue, uri);
+            }
+        }
     ));
-    window.add_action(&open_torrent);
+    window.add_action(&open_input);
     add.connect_clicked(glib::clone!(
         #[weak]
         window,

@@ -97,29 +97,29 @@ El código de Harbor contiene controles individuales de límites, pero su interf
 
 ## 8. Ajustes de la aplicación
 
-- Apariencia clara, oscura o del sistema.
-- Carpetas predeterminadas para descargas y torrents y ubicación de archivos temporales.
-- Concurrencia máxima e inicio automático o manual de descargas.
-- Notificaciones, prevención de suspensión e inicio de sesión automático.
-- Comportamiento del historial y ajustes de medios, torrents, velocidad, red y extensiones.
+- [x] Apariencia clara, oscura o del sistema.
+- [x] Carpetas iniciales para descargas y torrents, y carpeta temporal en el mismo sistema de archivos que el destino.
+- [x] Concurrencia máxima e inicio automático o manual de descargas.
+- [x] Notificaciones de resultado, inhibición de suspensión y arranque al iniciar sesión en Linux.
+- [x] Historial y ajustes de medios, torrents, velocidad, red y registro de extensiones.
+- [ ] Verificar notificaciones, inhibición, arranque y selección de carpetas en una sesión de GNOME en Fedora.
 
 ## 9. Entrada de enlaces e integración con el escritorio
 
-- Pegar varios enlaces e importar enlaces desde un archivo; en Harbor la importación es experimental.
-- Abrir torrents y magnets desde otras aplicaciones y recibir enlaces mediante una URL de aplicación.
-- Integrar navegadores y extensiones compatibles con Linux.
-- Evaluar un flujo para descargas que requieren una sesión de navegador.
-- Notificaciones, abrir archivo o carpeta y registrar tipos de archivo mediante mecanismos de Linux.
-
-La extensión de Safari es específica de macOS; las alternativas para Firefox y Chromium requieren diseño y validación propios.
+- [x] Pegar e importar varios enlaces desde un archivo UTF-8 y validar la lista antes de encolar.
+- [x] Abrir torrents, magnets y enlaces `shelter://add?url=…` mediante el escritorio.
+- [x] Extensiones para Firefox y Chromium con conexión local y menú contextual.
+- [x] Evaluar el trabajo con sesiones del navegador. El flujo admite enlaces firmados y cabeceras entregadas explícitamente al gestor.
+- [x] Notificaciones y acciones para abrir el archivo o revelarlo en su carpeta.
+- [ ] Verificar las asociaciones y cargar las extensiones en Firefox y Chromium en Fedora. Los manifiestos se preparan para instalación manual.
 
 ## 10. CLI y agentes
 
-- Añadir, listar, inspeccionar, pausar, reanudar, cancelar, reintentar y esperar descargas.
-- Gestionar etiquetas, límites, ajustes y archivos de torrents.
-- Ofrecer salida estructurada y un canal local seguro hacia la aplicación.
-- Evitar duplicaciones en reintentos de solicitudes.
-- Documentar e instalar una posible integración para agentes.
+- [x] Añadir, listar, inspeccionar, pausar, reanudar, cancelar, reintentar y esperar descargas con `shelter-cli`.
+- [x] Gestionar etiquetas, límites, ajustes y archivos de torrents desde la CLI.
+- [x] Salida JSON y socket Unix privado con verificación de credenciales del mismo usuario.
+- [x] Identificador de solicitud persistente para reintentar un alta sin duplicarla.
+- [x] Skill de Codex empaquetada con `make install-agent` y guía de uso.
 
 ## 11. Fiabilidad y pruebas
 

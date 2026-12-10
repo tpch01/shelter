@@ -897,6 +897,9 @@ fn download_media(
         job.save(store)?;
     }
     let path = publish(job, store, keep_both)?;
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        let _ = controls.updates.send(Update::Name(name.into()));
+    }
     let _ = fs::remove_file(directory.join(media::OUTPUT_RECORD));
     let _ = fs::remove_dir(directory);
     Ok(path)

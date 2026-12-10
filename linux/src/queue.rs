@@ -2201,6 +2201,7 @@ impl Queue {
         self.add_remove_actions(&popover, &content);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         append_window_action("Descargar video o audio…", "win.add-media");
+        append_window_action("Importar enlaces…", "win.import-links");
         append_window_action("Añadir torrent o magnet…", "win.add-torrent");
         append_window_action("Red y torrents…", "win.network");
         append_window_action("Gestionar etiquetas…", "win.manage-tags");
