@@ -243,6 +243,7 @@ fn accept(listener: UnixListener, sender: mpsc::SyncSender<Pending>, stopped: &A
 }
 
 fn serve(mut stream: UnixStream, sender: mpsc::SyncSender<Pending>) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let reply = match read_frame::<Request>(&mut stream) {
@@ -375,7 +376,13 @@ mod tests {
         let (server, requests) = Server::start(path.clone()).unwrap();
         assert!(Server::start(path.clone()).is_err());
         thread::scope(|scope| {
-            let client = scope.spawn(|| call(&path, &Request::List).unwrap());
+            let client = scope.spawn(|| {
+                let mut socket = UnixStream::connect(&path).unwrap();
+                assert!(same_user(&socket));
+                thread::sleep(Duration::from_millis(100));
+                write_frame(&mut socket, &Request::List).unwrap();
+                read_frame::<Reply>(&mut socket).unwrap()
+            });
             let pending = requests.recv_timeout(Duration::from_secs(3)).unwrap();
             assert!(matches!(pending.request, Request::List));
             pending
