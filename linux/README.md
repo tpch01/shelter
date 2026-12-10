@@ -105,6 +105,18 @@ tags throughout the list.
 Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
 **Alt+Enter** for details on the current selection.
 
+## Command line and agents
+
+With Shelter open, run `shelter-cli --help` to see the available commands.
+For example, `shelter-cli add URL --paused` returns an ID that you can pass
+to `inspect`, `resume`, or `wait`. Responses are JSON. Use the same UUID in
+`--request-id` when replaying an add with the same arguments after a timeout.
+Use `--headers-file` for HTTP request headers.
+
+The CLI connects over a Unix socket restricted to the same account as
+Shelter. Install the optional Codex skill with `make install-agent`; set
+`AGENT_SKILLS_DIR` to use a different skills directory.
+
 Install Rust, Cargo, pkgconf, GTK 4, libadwaita 1.4 or newer, and the GLib
 development tools (including `glib-compile-resources`). Run
 `cargo run --locked` from this directory. Install `yt-dlp`, `ffmpeg` and

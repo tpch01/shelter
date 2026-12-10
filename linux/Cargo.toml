@@ -2,6 +2,7 @@
 name = "shelter"
 version = "0.1.0"
 edition = "2021"
+default-run = "shelter"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9" }

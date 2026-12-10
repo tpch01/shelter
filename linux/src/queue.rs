@@ -19,6 +19,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod automation;
+
 const MAX_LIMIT: u32 = 16;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -145,6 +147,7 @@ struct Entry {
     columns: ui::RowColumns,
     metrics: Cell<Option<Metrics>>,
     torrent_activity: RefCell<torrent::Activity>,
+    torrent_files: RefCell<Vec<torrent::TorrentFile>>,
     primary: gtk::Button,
     cancel: gtk::Button,
     job: RefCell<direct::Job>,
@@ -236,6 +239,7 @@ pub struct Queue {
     list: glib::WeakRef<gtk::ListBox>,
     stack: glib::WeakRef<gtk::Stack>,
     table_metadata: gtk::Box,
+    traffic_selector: glib::WeakRef<gtk::MenuButton>,
     details_split: glib::WeakRef<adw::OverlaySplitView>,
     details: Rc<ui::DetailsPane>,
     settings_path: PathBuf,
@@ -252,6 +256,7 @@ pub struct Queue {
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
     tag_book: RefCell<tags::Book>,
+    recent: RefCell<VecDeque<serde_json::Value>>,
 }
 
 impl Queue {
@@ -273,6 +278,7 @@ impl Queue {
             list: library.list.downgrade(),
             stack: library.stack.downgrade(),
             table_metadata: library.table_metadata.clone(),
+            traffic_selector: library.traffic.downgrade(),
             details_split: library.details_split.downgrade(),
             details: library.details.clone(),
             settings_path,
@@ -291,6 +297,7 @@ impl Queue {
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
+            recent: RefCell::default(),
         })
     }
 
@@ -433,6 +440,7 @@ impl Queue {
                 eta: None,
             })),
             torrent_activity: RefCell::default(),
+            torrent_files: RefCell::default(),
             primary,
             cancel,
             job: RefCell::new(job),
@@ -613,6 +621,7 @@ impl Queue {
                         }
                         *entry.torrent_activity.borrow_mut() = activity;
                     }
+                    Ok(Update::TorrentFiles(files)) => *entry.torrent_files.borrow_mut() = files,
                     Ok(Update::Finished(job, finish)) => {
                         queue.finish(&entry, *job, finish);
                         return glib::ControlFlow::Break;
@@ -664,6 +673,7 @@ impl Queue {
                 }
             }
             Finished::Completed(path) => {
+                self.record_completion(entry, &path);
                 self.notify(entry, "Download completed");
                 self.entries
                     .borrow_mut()

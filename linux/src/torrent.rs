@@ -40,6 +40,7 @@ pub struct Preview {
     pub trackers: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
 pub struct TorrentFile {
     pub index: u32,
     pub path: PathBuf,
@@ -54,7 +55,7 @@ impl Selection {
                 matches!(url.scheme(), "file" | "http" | "https")
                     && data.len() <= MAX_METADATA.div_ceil(3) * 4
             }
-            None => is_magnet(url),
+            None => matches!(url.scheme(), "file" | "http" | "https") || is_magnet(url),
         }
     }
 }
@@ -305,6 +306,22 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub fn preview(source: &Url, policy: &Policy, cancelled: &AtomicBool) -> Result<Preview> {
+    let metadata = load_source_metadata(source, policy, cancelled)?;
+    let root = std::env::temp_dir().join(format!(
+        "shelter-torrent-{}",
+        gtk::glib::uuid_string_random()
+    ));
+    private_directory(&root)?;
+    let result = preview_in(source, metadata, policy, cancelled, &root);
+    let _ = fs::remove_dir_all(root);
+    result
+}
+
+pub fn load_source_metadata(
+    source: &Url,
+    policy: &Policy,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>> {
     let metadata = if source.scheme() == "file" {
         let path = source
             .to_file_path()
@@ -323,14 +340,7 @@ pub fn preview(source: &Url, policy: &Policy, cancelled: &AtomicBool) -> Result<
     } else {
         return Err("Enter a torrent URL or a valid magnet link".into());
     };
-    let root = std::env::temp_dir().join(format!(
-        "shelter-torrent-{}",
-        gtk::glib::uuid_string_random()
-    ));
-    private_directory(&root)?;
-    let result = preview_in(source, metadata, policy, cancelled, &root);
-    let _ = fs::remove_dir_all(root);
-    result
+    Ok(metadata)
 }
 
 fn encode_metadata(reader: impl Read) -> Result<String> {
@@ -497,12 +507,13 @@ pub fn download(
             options.as_object_mut().unwrap().remove("seed-time");
             options["seed-ratio"] = json!(ratio.to_string());
         }
-        if selection.metadata.is_some() {
+        if selection.metadata.is_some() && !selection.files.is_empty() {
             options["select-file"] = json!(indexes(selection));
         }
         daemon.add(source, selection.metadata.as_deref(), options)?;
     }
     let mut previous_bytes = None;
+    let mut reported_files = false;
     loop {
         if let Err(error) = controls.check_stream() {
             let _ = daemon.call("aria2.forcePause", vec![json!(gid)]);
@@ -521,6 +532,16 @@ pub fn download(
             rate = new_rate;
         }
         let status = daemon.status(gid)?;
+        if !reported_files {
+            if let Some(name) = status["bittorrent"]["info"]["name"].as_str() {
+                let entries = files(&status, &payload)?;
+                if !entries.is_empty() {
+                    let _ = controls.updates.send(Update::Name(name.into()));
+                    let _ = controls.updates.send(Update::TorrentFiles(entries));
+                    reported_files = true;
+                }
+            }
+        }
         if reannounce.swap(false, Ordering::Relaxed) {
             let _ = daemon.call("aria2.forceBtAnnounce", vec![json!(gid)]);
         }
@@ -560,7 +581,15 @@ pub fn download(
                     "bt-exclude-tracker": selection.excluded_trackers.join(","),
                 });
                 if status["bittorrent"]["info"]["name"].is_string() {
-                    options["select-file"] = json!(indexes(selection));
+                    options["select-file"] = if selection.files.is_empty() {
+                        json!(files(&status, &payload)?
+                            .iter()
+                            .map(|file| file.index.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","))
+                    } else {
+                        json!(indexes(selection))
+                    };
                 }
                 if !policy.uploads {
                     options["seed-time"] = json!("0");

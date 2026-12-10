@@ -358,6 +358,16 @@ impl Job {
         }
     }
 
+    pub fn set_torrent_files(&mut self, files: Vec<u32>) -> bool {
+        if let Some(torrent) = &mut self.torrent {
+            if self.torrent_output.is_none() {
+                torrent.files = files;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn uses_external_engine(&self) -> bool {
         self.is_torrent() || self.media.is_some()
     }
@@ -395,6 +405,10 @@ impl Job {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn use_id(&mut self, id: String) {
+        self.id = id;
     }
 
     pub fn set_temporary_folder(&mut self, path: &Path) -> io::Result<()> {
@@ -728,15 +742,18 @@ fn download_torrent(
             .filter(|character| *character != '-')
             .take(16)
             .collect();
-        let result = torrent::download(
-            &Url::parse(&job.source)?,
-            selection,
-            &root,
-            &gid,
-            controls,
-            policy,
-            requests,
-        )?;
+        let source = Url::parse(&job.source)?;
+        let mut selection = selection.clone();
+        if selection.metadata.is_none() {
+            selection.metadata =
+                torrent::load_source_metadata(&source, policy, controls.cancelled)?;
+            if selection.metadata.is_some() {
+                job.torrent = Some(selection.clone());
+                job.save(store)?;
+            }
+        }
+        let result =
+            torrent::download(&source, &selection, &root, &gid, controls, policy, requests)?;
         let payload = root.join("payload");
         let directory = result.files.len() > 1;
         let first = &result.files[0].path;
