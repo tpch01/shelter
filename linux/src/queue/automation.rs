@@ -50,7 +50,7 @@ impl Queue {
         }
         let result = match pending.request {
             Request::PreviewTorrent { source } => {
-                self.preview_for_client(source, vec![], pending.reply);
+                self.preview_for_client(source, None, vec![], pending.reply);
                 return;
             }
             Request::TorrentFiles { id, select } => {
@@ -223,7 +223,12 @@ impl Queue {
                     );
                 job = job.with_torrent(torrent::Selection {
                     title,
-                    metadata: None,
+                    metadata: source
+                        .to_file_path()
+                        .ok()
+                        .map(|path| torrent::load_local_metadata(&path))
+                        .transpose()
+                        .map_err(display)?,
                     files: item.files.clone(),
                     sequential: item.sequential,
                     seed_ratio: item.seed_ratio,
@@ -446,7 +451,12 @@ impl Queue {
         let selection = job.torrent_selection().expect("torrent job");
         let files = entry.torrent_files.borrow();
         if files.is_empty() {
-            self.preview_for_client(job.source().into(), selection.files.clone(), reply);
+            self.preview_for_client(
+                job.source().into(),
+                selection.metadata.clone(),
+                selection.files.clone(),
+                reply,
+            );
         } else {
             let _ = reply.send(Reply::Success {
                 result: json!({"files": &*files, "selected": selection.files}),
@@ -457,6 +467,7 @@ impl Queue {
     fn preview_for_client(
         &self,
         source: String,
+        metadata: Option<String>,
         selected: Vec<u32>,
         reply: std::sync::mpsc::SyncSender<Reply>,
     ) {
@@ -468,7 +479,7 @@ impl Queue {
         });
         std::thread::spawn(move || {
             let result = options.and_then(|(source, policy)| {
-                let preview = torrent::preview(&source, &policy, &AtomicBool::new(false)).map_err(display)?;
+                let preview = torrent::preview_with_metadata(&source, metadata, &policy, &AtomicBool::new(false)).map_err(display)?;
                 Ok(json!({"title": preview.title, "files": preview.files, "trackers": preview.trackers, "selected": selected}))
             });
             let _ = reply.send(Reply::from_result(result));

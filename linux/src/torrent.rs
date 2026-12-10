@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::error::Error;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::unix::fs::DirBuilderExt;
@@ -306,7 +306,19 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub fn preview(source: &Url, policy: &Policy, cancelled: &AtomicBool) -> Result<Preview> {
-    let metadata = load_source_metadata(source, policy, cancelled)?;
+    preview_with_metadata(source, None, policy, cancelled)
+}
+
+pub fn preview_with_metadata(
+    source: &Url,
+    metadata: Option<String>,
+    policy: &Policy,
+    cancelled: &AtomicBool,
+) -> Result<Preview> {
+    let metadata = match metadata {
+        Some(metadata) => Some(metadata),
+        None => load_source_metadata(source, policy, cancelled)?,
+    };
     let root = std::env::temp_dir().join(format!(
         "shelter-torrent-{}",
         gtk::glib::uuid_string_random()
@@ -326,7 +338,7 @@ pub fn load_source_metadata(
         let path = source
             .to_file_path()
             .map_err(|_| "Choose a local torrent file")?;
-        Some(encode_metadata(File::open(path)?)?)
+        Some(load_local_metadata(&path)?)
     } else if matches!(source.scheme(), "http" | "https") {
         Some(encode_metadata(request_with_retry(
             source,
@@ -341,6 +353,17 @@ pub fn load_source_metadata(
         return Err("Enter a torrent URL or a valid magnet link".into());
     };
     Ok(metadata)
+}
+
+pub fn load_local_metadata(path: &Path) -> Result<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err("Choose a regular torrent file".into());
+    }
+    encode_metadata(file)
 }
 
 fn encode_metadata(reader: impl Read) -> Result<String> {
