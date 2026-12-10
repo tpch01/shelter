@@ -62,33 +62,36 @@ interfaz del punto 3.
 
 ## 5. Descargas de video y audio
 
-- Detectar o seleccionar URLs de medios y consultar sus metadatos.
-- Mostrar título, formatos disponibles, video, audio y resolución; establecer preferencias predeterminadas.
-- Combinar audio y video mediante FFmpeg cuando corresponda.
-- Mostrar progreso y errores, cancelar procesos secundarios y permitir reintentos o recuperación según el motor.
-- Preparar ejecutables y dependencias de Linux y revisar sus licencias.
+- [x] Consultar metadatos de una URL desde **Descargar video o audio…**.
+- [x] Mostrar título, formatos y resolución y guardar el formato predeterminado.
+- [x] Combinar pistas de audio y video mediante FFmpeg y permitir extracción a MP3.
+- [x] Mostrar progreso y errores, detener el motor y sus procesos al pausar o cancelar y recuperar fragmentos cuando el origen lo permite.
+- [x] Documentar las dependencias externas y sus licencias en [NOTICE.md](../NOTICE.md).
+- [ ] Validar las dependencias y el flujo de medios en Fedora. La prueba local comprobó la extracción a MP3 en macOS.
 
 ## 6. Torrents y magnets
 
-- Abrir archivos `.torrent`, URLs de torrent y magnets; integrar un motor Linux.
-- Consultar metadatos, previsualizar contenido y elegir archivos.
-- Mostrar progreso, velocidades, pares y estado de siembra.
-- Pausar, reanudar, cancelar y recuperar torrents; elegir descarga secuencial.
-- Permitir o bloquear subidas, configurar siembra posterior y límite por proporción.
-- Consultar, añadir, quitar y volver a anunciar trackers.
-- Vigilar una carpeta para importar torrents y configurar puerto entrante.
-- Registrar asociaciones de archivos y magnets en Linux.
-- Gestionar archivos de control y recuperación sin pérdida de datos.
+- [x] Abrir archivos `.torrent`, URLs de torrent y magnets con aria2-next.
+- [x] Consultar metadatos, previsualizar el contenido y elegir archivos.
+- [x] Mostrar progreso, velocidades, pares y estado de siembra.
+- [x] Pausar, reanudar, cancelar, conservar el estado y elegir descarga secuencial.
+- [x] Controlar subidas y configurar siembra posterior por proporción.
+- [x] Añadir y excluir trackers al crear o pausar la descarga, consultarlos y volver a anunciar durante la descarga.
+- [x] Vigilar una carpeta para abrir el diálogo de importación y configurar el puerto entrante.
+- [x] Declarar asociaciones de torrents y magnets en el lanzador de Linux.
+- [x] Guardar el estado del motor aparte y publicar únicamente los archivos seleccionados sin sobreescribir archivos existentes.
+- [ ] Verificar en Fedora la compilación de aria2-next y las asociaciones, y probar magnets y siembra con pares controlados.
 
 ## 7. Red, velocidad y privacidad
 
-- Límites globales de descarga y subida, valores predeterminados y perfiles de tráfico.
-- Número de conexiones por descarga.
-- Proxy e interfaz de red.
-- Lista de bloqueo de IP para torrents.
-- Evaluar una VPN privada para torrents equivalente a la opción experimental de Harbor.
-- Mantener un comportamiento seguro ante la caída de la interfaz o VPN configurada.
-- Revisar los datos privados guardados en historial, errores y registros.
+- [x] Repartir el límite global de descarga entre HTTP y los motores activos, limitar subidas de torrents y conservar los perfiles de tráfico.
+- [x] Configurar de una a ocho conexiones por descarga HTTP.
+- [x] Configurar proxy HTTP e interfaz para torrents y sus metadatos.
+- [x] Importar una lista local de bloqueo de IPv4 e IPv6 para torrents.
+- [x] Evaluar la alternativa de enlazar torrents a una VPN administrada por Linux y documentar su alcance.
+- [x] Exigir que la interfaz elegida exista al arrancar el motor y detenerlo si cambian sus direcciones.
+- [x] Mantener las cabeceras en memoria y permitir omitir los enlaces de las nuevas entradas del historial.
+- [ ] Verificar con una VPN en Linux la caída y reconexión, incluyendo tráfico de pares, trackers y DNS. La prueba local comprobó el rechazo de una interfaz inexistente.
 
 El código de Harbor contiene controles individuales de límites, pero su interfaz está desactivada por una bandera de función en esta copia.
 

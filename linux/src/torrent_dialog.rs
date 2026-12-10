@@ -89,13 +89,22 @@ pub fn show(queue: &Rc<Queue>, initial: Option<&str>) {
                 status.set_text("Enter a URL, a magnet link or choose a torrent file.");
                 return;
             };
+            let policy = match queue.network().and_then(|settings| {
+                let proxy = settings.proxy_url()?;
+                Ok(torrent::Policy::from_settings(&settings, proxy))
+            }) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    status.set_text(&error.to_string());
+                    return;
+                }
+            };
             next.set_sensitive(false);
             open.set_sensitive(false);
             url.set_sensitive(false);
             status.set_text("Loading torrent metadata…");
             let worker_cancelled = cancelled.clone();
             let worker_source = source.clone();
-            let policy = queue.torrent_policy();
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
                 let result = torrent::preview(&worker_source, &policy, &worker_cancelled)
@@ -215,7 +224,11 @@ fn select(queue: &Rc<Queue>, source: Url, preview: torrent::Preview) {
     ratio.set_value(1.0);
     ratio.set_sensitive(false);
     ui::accessible_label(&ratio, "Maximum seed ratio");
-    seeding.set_sensitive(queue.torrent_policy().uploads);
+    seeding.set_sensitive(
+        queue
+            .network()
+            .is_ok_and(|settings| settings.torrent_uploads),
+    );
     if !seeding.is_sensitive() {
         seeding.set_tooltip_text(Some("Enable torrent uploads in Preferences first"));
     }
@@ -297,6 +310,10 @@ fn select(queue: &Rc<Queue>, source: Url, preview: torrent::Preview) {
                     .filter(|(_, check)| !check.is_active())
                     .filter_map(|(url, _)| torrent::tracker_url(url))
                     .collect(),
+                tracker_urls: tracker_rows
+                    .iter()
+                    .filter_map(|(url, _)| torrent::tracker_url(url))
+                    .collect(),
             };
             let source = source.clone();
             let start_paused = paused.is_active();
@@ -349,6 +366,89 @@ pub fn trackers(parent: &gtk::Window, trackers: &[String]) {
             .child(&label)
             .build(),
     );
+    dialog.present();
+}
+
+pub fn edit_trackers(
+    parent: &gtk::Window,
+    selection: &torrent::Selection,
+    save: impl Fn(Vec<String>, Vec<String>) -> bool + 'static,
+) {
+    let dialog = gtk::Dialog::builder()
+        .title("Edit Torrent Trackers")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(480)
+        .build();
+    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+    dialog
+        .add_button("Save", gtk::ResponseType::Accept)
+        .add_css_class("suggested-action");
+    let content = dialog.content_area();
+    space(&content);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let mut rows = Vec::new();
+    for url in selection
+        .tracker_urls
+        .iter()
+        .chain(&selection.added_trackers)
+    {
+        if rows.iter().any(|(value, _)| value == url) {
+            continue;
+        }
+        let check = gtk::CheckButton::builder()
+            .label(url)
+            .active(!selection.excluded_trackers.contains(url))
+            .build();
+        list.append(&check);
+        rows.push((url.clone(), check));
+    }
+    content.append(
+        &gtk::ScrolledWindow::builder()
+            .max_content_height(180)
+            .propagate_natural_height(true)
+            .child(&list)
+            .build(),
+    );
+    let add = gtk::Entry::builder()
+        .placeholder_text("Add tracker URL (optional)")
+        .build();
+    content.append(&add);
+    let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    feedback.add_css_class("error");
+    content.append(&feedback);
+    let original = selection.tracker_urls.clone();
+    dialog.connect_response(move |dialog, response| {
+        if response != gtk::ResponseType::Accept {
+            dialog.close();
+            return;
+        }
+        let mut added = Vec::new();
+        let mut excluded = Vec::new();
+        for (url, check) in &rows {
+            if original.contains(url) {
+                if !check.is_active() {
+                    excluded.push(url.clone());
+                }
+            } else if check.is_active() {
+                added.push(url.clone());
+            }
+        }
+        let url = add.text();
+        if !url.trim().is_empty() {
+            let Some(url) = torrent::tracker_url(url.trim()) else {
+                feedback.set_text("Enter an HTTP, HTTPS or UDP tracker URL.");
+                return;
+            };
+            excluded.retain(|excluded| excluded != &url);
+            if !original.contains(&url) && !added.contains(&url) {
+                added.push(url);
+            }
+        }
+        if save(added, excluded) {
+            dialog.close();
+        }
+    });
     dialog.present();
 }
 

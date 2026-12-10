@@ -1,6 +1,6 @@
 use crate::{
-    direct, estimate_remaining, history, parse_request_headers, report_error, tags, torrent,
-    traffic, ui, Update,
+    direct, estimate_remaining, history, network, parse_request_headers, report_error, tags,
+    torrent, traffic, ui, Update,
 };
 use adw::prelude::*;
 use gtk::glib;
@@ -29,6 +29,8 @@ struct Settings {
     auto_clear: bool,
     traffic_mode: traffic::Mode,
     custom_traffic_kib: u32,
+    connections: u8,
+    media_format: u32,
 }
 
 impl Default for Settings {
@@ -39,6 +41,8 @@ impl Default for Settings {
             auto_clear: false,
             traffic_mode: traffic::Mode::Unlimited,
             custom_traffic_kib: 1024,
+            connections: 1,
+            media_format: 0,
         }
     }
 }
@@ -49,6 +53,8 @@ impl Settings {
             Ok(data) => {
                 let mut settings: Self = serde_json::from_slice(&data).map_err(io::Error::other)?;
                 settings.limit = settings.limit.clamp(1, MAX_LIMIT);
+                settings.connections = settings.connections.clamp(1, 8);
+                settings.media_format = settings.media_format.min(2);
                 Ok(settings)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -234,6 +240,10 @@ pub struct Queue {
     details: Rc<ui::DetailsPane>,
     settings_path: PathBuf,
     settings: Cell<Settings>,
+    network_path: PathBuf,
+    network: RefCell<Result<network::Settings, String>>,
+    torrent_watch: RefCell<Option<gtk::gio::FileMonitor>>,
+    closing: Cell<bool>,
     traffic: Arc<traffic::Meter>,
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
@@ -243,6 +253,8 @@ pub struct Queue {
 impl Queue {
     pub fn new(library: &ui::Library) -> Rc<Self> {
         let settings_path = glib::user_config_dir().join("shelter").join("queue.json");
+        let network_path = settings_path.with_file_name("network.json");
+        let network = network::Settings::load(&network_path).map_err(|error| error.to_string());
         let settings = Settings::load(&settings_path).unwrap_or_else(|error| {
             eprintln!("Could not load Shelter queue preferences: {error}");
             Settings::default()
@@ -255,6 +267,10 @@ impl Queue {
             details: library.details.clone(),
             settings_path,
             settings: Cell::new(settings),
+            network_path,
+            network: RefCell::new(network),
+            torrent_watch: RefCell::default(),
+            closing: Cell::new(false),
             traffic: Arc::new(traffic::Meter::new(
                 settings.traffic_mode.rate(settings.custom_traffic_kib),
             )),
@@ -437,6 +453,9 @@ impl Queue {
     }
 
     fn pump(self: &Rc<Self>) {
+        if self.closing.get() {
+            return;
+        }
         loop {
             let entries = self.entries.borrow();
             let torrent_running = entries
@@ -466,6 +485,21 @@ impl Queue {
     }
 
     fn start(self: &Rc<Self>, entry: &Rc<Entry>) {
+        let (proxy, torrent_policy) = match self.network().and_then(|settings| {
+            let proxy = settings.proxy_url()?;
+            let policy = torrent::Policy::from_settings(&settings, proxy.clone());
+            Ok((proxy, policy))
+        }) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.display(
+                    entry,
+                    Status::Paused,
+                    &format!("Could not load network preferences: {error}"),
+                );
+                return;
+            }
+        };
         let mut job = entry.job.borrow().clone();
         job.queue_state = direct::QueueState::Interrupted;
         job.started_at
@@ -493,8 +527,8 @@ impl Queue {
         let keep_both = entry.keep_both.get();
         let (sender, receiver) = mpsc::channel();
         let traffic = self.traffic.clone();
-        let torrent_policy = self.torrent_policy();
         std::thread::spawn(move || {
+            let _transfer = traffic.register(job.uses_external_engine());
             let controls = direct::Controls {
                 updates: &sender,
                 cancelled: &cancelled,
@@ -502,6 +536,7 @@ impl Queue {
                 yield_when_paused: true,
                 traffic: Some(&traffic),
                 torrent: Some((&torrent_policy, &reannounce)),
+                proxy: proxy.as_ref(),
             };
             let result = direct::download(
                 &mut job,
@@ -632,7 +667,11 @@ impl Queue {
                     id: Some(job.id().into()),
                     name: entry.row.title().to_string(),
                     status: format!("Saved to {}", path.display()),
-                    recipe: Some(job.recipe()),
+                    recipe: self
+                        .network()
+                        .ok()
+                        .filter(|settings| !settings.omit_history_sources)
+                        .map(|_| job.recipe()),
                     size: job.progress().map(|(bytes, _)| bytes).or(Some(0)),
                     created_at: job.created_at,
                     started_at: job.started_at,
@@ -1349,6 +1388,43 @@ impl Queue {
                             worker.reannounce.store(true, Ordering::Relaxed);
                         }
                     }
+                }),
+            );
+        }
+        if self
+            .find_transfer(row)
+            .is_some_and(|entry| entry.job.borrow().is_torrent() && entry.status.get().can_start())
+        {
+            add(
+                "Edit torrent trackers…",
+                Box::new(|queue, row| {
+                    let (Some(entry), Some(parent)) = (queue.find_transfer(row), queue.parent())
+                    else {
+                        return;
+                    };
+                    let job = entry.job.borrow();
+                    let Some(selection) = job.torrent_selection() else {
+                        return;
+                    };
+                    let entry = Rc::downgrade(&entry);
+                    crate::torrent_dialog::edit_trackers(
+                        &parent,
+                        selection,
+                        glib::clone!(
+                            #[weak]
+                            queue,
+                            #[upgrade_or]
+                            false,
+                            move |added, excluded| {
+                                let Some(entry) = entry.upgrade() else {
+                                    return false;
+                                };
+                                let mut updated = entry.job.borrow().clone();
+                                updated.set_torrent_trackers(added, excluded);
+                                queue.save_job(&entry, updated)
+                            }
+                        ),
+                    );
                 }),
             );
         }
@@ -2090,6 +2166,7 @@ impl Queue {
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         append_window_action("Descargar video o audio…", "win.add-media");
         append_window_action("Añadir torrent o magnet…", "win.add-torrent");
+        append_window_action("Red y torrents…", "win.network");
         append_window_action("Gestionar etiquetas…", "win.manage-tags");
         append_window_action("Preferencias de descarga…", "win.preferences");
         popover.set_child(Some(&content));
@@ -2249,8 +2326,133 @@ impl Queue {
         }
     }
 
-    pub fn torrent_policy(&self) -> torrent::Policy {
-        torrent::Policy::default()
+    pub fn network(&self) -> io::Result<network::Settings> {
+        self.network
+            .borrow()
+            .as_ref()
+            .cloned()
+            .map_err(|error| io::Error::other(error.clone()))
+    }
+
+    pub fn close_when_idle(self: &Rc<Self>, window: &adw::ApplicationWindow) -> glib::Propagation {
+        let busy = self
+            .entries
+            .borrow()
+            .iter()
+            .any(|entry| entry.worker.borrow().is_some());
+        if !busy {
+            return glib::Propagation::Proceed;
+        }
+        if !self.closing.replace(true) {
+            for entry in self.entries.borrow().iter() {
+                if entry.status.get() == Status::Active {
+                    self.pause(entry);
+                }
+            }
+            glib::timeout_add_local(
+                Duration::from_millis(150),
+                glib::clone!(
+                    #[weak]
+                    window,
+                    #[weak(rename_to = queue)]
+                    self,
+                    #[upgrade_or]
+                    glib::ControlFlow::Break,
+                    move || {
+                        if queue
+                            .entries
+                            .borrow()
+                            .iter()
+                            .any(|entry| entry.worker.borrow().is_some())
+                        {
+                            return glib::ControlFlow::Continue;
+                        }
+                        window.close();
+                        glib::ControlFlow::Break
+                    }
+                ),
+            );
+        }
+        glib::Propagation::Stop
+    }
+
+    pub fn download_connections(&self) -> u8 {
+        self.settings.get().connections
+    }
+
+    pub fn media_format(&self) -> u32 {
+        self.settings.get().media_format
+    }
+
+    pub fn save_network(self: &Rc<Self>, settings: network::Settings) -> io::Result<()> {
+        let old = self.network().ok();
+        settings.save(&self.network_path)?;
+        let route_changed = old.as_ref().is_some_and(|old| old.proxy != settings.proxy);
+        let torrent_changed = old.as_ref().is_some_and(|old| {
+            old.torrent_interface != settings.torrent_interface
+                || old.torrent_uploads != settings.torrent_uploads
+                || old.torrent_upload_kib != settings.torrent_upload_kib
+                || old.torrent_port != settings.torrent_port
+                || old.blocklist != settings.blocklist
+        });
+        let active: Vec<_> = self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|entry| {
+                entry.status.get() == Status::Active
+                    && (route_changed || (torrent_changed && entry.job.borrow().is_torrent()))
+            })
+            .cloned()
+            .collect();
+        *self.network.borrow_mut() = Ok(settings);
+        for entry in active {
+            self.pause(&entry);
+        }
+        self.watch_torrents();
+        Ok(())
+    }
+
+    pub fn watch_torrents(self: &Rc<Self>) {
+        if let Some(monitor) = self.torrent_watch.borrow_mut().take() {
+            monitor.cancel();
+        }
+        let Ok(settings) = self.network() else {
+            return;
+        };
+        if settings.watch.as_os_str().is_empty() {
+            return;
+        }
+        let monitor = gtk::gio::File::for_path(settings.watch).monitor_directory(
+            gtk::gio::FileMonitorFlags::WATCH_MOVES,
+            gtk::gio::Cancellable::NONE,
+        );
+        match monitor {
+            Ok(monitor) => {
+                monitor.connect_changed(glib::clone!(
+                    #[weak(rename_to = queue)]
+                    self,
+                    move |_, file, _, event| {
+                        if matches!(
+                            event,
+                            gtk::gio::FileMonitorEvent::ChangesDoneHint
+                                | gtk::gio::FileMonitorEvent::MovedIn
+                        ) && file.path().is_some_and(|path| {
+                            path.extension()
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
+                                && path.is_file()
+                        }) {
+                            crate::torrent_dialog::show(&queue, Some(&file.uri()));
+                        }
+                    }
+                ));
+                *self.torrent_watch.borrow_mut() = Some(monitor);
+            }
+            Err(error) => self.error(
+                "Could not watch the torrent import folder",
+                &io::Error::other(error),
+            ),
+        }
     }
 
     pub fn show_preferences(self: &Rc<Self>) {
@@ -2296,6 +2498,26 @@ impl Queue {
         group.add(&limit_row);
         group.add(&auto_row);
         group.add(&clear_row);
+        let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
+        connections.set_valign(gtk::Align::Center);
+        connections.set_value(f64::from(settings.connections));
+        let connections_row = adw::ActionRow::builder()
+            .title("Connections per direct download")
+            .subtitle("Used on servers that support validated ranges")
+            .build();
+        connections_row.add_suffix(&connections);
+        connections_row.set_activatable_widget(Some(&connections));
+        group.add(&connections_row);
+        let media_format = adw::ComboRow::builder()
+            .title("Default media format")
+            .model(&gtk::StringList::new(&[
+                "Best video",
+                "Original audio",
+                "MP3 audio",
+            ]))
+            .selected(settings.media_format)
+            .build();
+        group.add(&media_format);
         page.add(&group);
         dialog.add(&page);
 
@@ -2307,11 +2529,17 @@ impl Queue {
             auto,
             #[weak]
             clear,
+            #[weak]
+            connections,
+            #[weak]
+            media_format,
             move || {
                 let updated = Settings {
                     limit: limit.value_as_int() as u32,
                     auto_start: auto.is_active(),
                     auto_clear: clear.is_active(),
+                    connections: connections.value_as_int() as u8,
+                    media_format: media_format.selected(),
                     ..queue.settings.get()
                 };
                 match updated.save(&queue.settings_path) {
@@ -2327,7 +2555,11 @@ impl Queue {
         limit.connect_value_changed(move |_| update());
         let update = changed.clone();
         auto.connect_active_notify(move |_| update());
-        clear.connect_active_notify(move |_| changed());
+        let update = changed.clone();
+        clear.connect_active_notify(move |_| update());
+        let update = changed.clone();
+        connections.connect_value_changed(move |_| update());
+        media_format.connect_selected_notify(move |_| changed());
         dialog.present();
     }
 }
@@ -2494,6 +2726,7 @@ mod tests {
             yield_when_paused: true,
             traffic: None,
             torrent: None,
+            proxy: None,
         };
         let error =
             direct::download(&mut job, &store, &HeaderMap::new(), false, &controls).unwrap_err();

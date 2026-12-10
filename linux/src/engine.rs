@@ -1,6 +1,6 @@
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,26 +8,28 @@ pub struct Process(Child);
 
 impl Process {
     pub fn start(command: &mut Command, binary: &str) -> io::Result<Self> {
-        command
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map(Self)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    io::Error::new(
-                        error.kind(),
-                        format!("Install {binary} and restart Shelter"),
-                    )
-                } else {
-                    error
-                }
-            })
+        command.process_group(0).spawn().map(Self).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    error.kind(),
+                    format!("Install {binary} and restart Shelter"),
+                )
+            } else {
+                error
+            }
+        })
     }
 
-    pub fn stdout(&mut self) -> Option<std::process::ChildStdout> {
+    pub fn stdout(&mut self) -> Option<ChildStdout> {
         self.0.stdout.take()
+    }
+
+    pub fn stderr(&mut self) -> Option<ChildStderr> {
+        self.0.stderr.take()
+    }
+
+    pub fn stdin(&mut self) -> Option<ChildStdin> {
+        self.0.stdin.take()
     }
 
     pub fn status(&mut self) -> io::Result<Option<ExitStatus>> {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
 use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -33,7 +33,7 @@ pub struct Preview {
     pub formats: Vec<(Format, String)>,
 }
 
-fn command() -> Command {
+fn command(proxy: Option<&Url>) -> Command {
     let mut command = Command::new("yt-dlp");
     command.args([
         "--ignore-config",
@@ -41,54 +41,104 @@ fn command() -> Command {
         "--no-cache-dir",
         "--socket-timeout",
         "15",
+        "--batch-file",
+        "-",
     ]);
+    if let Some(proxy) = proxy {
+        command.args(["--proxy", proxy.as_str()]);
+    }
     command
 }
 
 fn run(
     command: &mut Command,
+    source: &Url,
     check: impl Fn() -> Result<()>,
     mut line: impl FnMut(&str),
 ) -> Result<()> {
-    let mut child = Process::start(command.stdout(Stdio::piped()), "yt-dlp")?;
-    let output = child.stdout().expect("piped yt-dlp output");
+    let mut child = Process::start(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        "yt-dlp",
+    )?;
+    let mut stdin = child.stdin().expect("piped yt-dlp input");
+    writeln!(stdin, "{}", source.as_str())?;
+    drop(stdin);
     let (sender, receiver) = mpsc::sync_channel(32);
-    std::thread::spawn(move || {
-        for output in BufReader::new(output)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            if sender.send(output).is_err() {
-                break;
-            }
-        }
-    });
+    read_lines(
+        child.stdout().expect("piped yt-dlp output"),
+        sender.clone(),
+        false,
+    );
+    read_lines(child.stderr().expect("piped yt-dlp errors"), sender, true);
+    let mut diagnostic = None;
     loop {
         check()?;
         match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(output) => line(&output),
+            Ok((output, false)) => line(&output),
+            Ok((output, true)) => diagnostic = explain_error(&output).or(diagnostic),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => match child.status()? {
                 Some(status) if status.success() => return Ok(()),
-                Some(status) => {
-                    return Err(format!(
-                        "yt-dlp failed ({status}). Check whether the source is available and FFmpeg is installed"
-                    )
-                    .into())
-                }
+                Some(status) => return Err(diagnostic.map_or_else(|| format!(
+                    "yt-dlp failed ({status}). Check whether the source is available and FFmpeg is installed"
+                ), str::to_owned).into()),
                 None => std::thread::sleep(Duration::from_millis(50)),
             },
         }
     }
 }
 
-pub fn preview(url: &Url, cancelled: &std::sync::atomic::AtomicBool) -> Result<Preview> {
-    let mut command = command();
-    command.args(["--dump-single-json", "--", url.as_str()]);
+fn read_lines(
+    output: impl Read + Send + 'static,
+    sender: mpsc::SyncSender<(String, bool)>,
+    diagnostic: bool,
+) {
+    std::thread::spawn(move || {
+        for output in BufReader::new(output)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if sender.send((output, diagnostic)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn explain_error(line: &str) -> Option<&'static str> {
+    let message = line.to_ascii_lowercase();
+    if message.contains("unsupported url") {
+        Some("yt-dlp does not support this media URL")
+    } else if message.contains("ffmpeg not found")
+        || message.contains("ffprobe and ffmpeg not found")
+    {
+        Some("Install FFmpeg and ffprobe to process media")
+    } else if message.contains("requested format is not available") {
+        Some("The selected media format is no longer available")
+    } else if message.contains("http error 403") {
+        Some("The server denied access to this media")
+    } else if message.contains("http error 404") || message.contains("video unavailable") {
+        Some("The media is no longer available at this URL")
+    } else {
+        None
+    }
+}
+
+pub fn preview(
+    url: &Url,
+    cancelled: &std::sync::atomic::AtomicBool,
+    proxy: Option<&Url>,
+) -> Result<Preview> {
+    let mut command = command(proxy);
+    command.arg("--dump-single-json");
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut metadata = None;
     run(
         &mut command,
+        url,
         || {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("Media lookup cancelled".into());
@@ -175,10 +225,92 @@ pub fn download(
         Err(error) => return Err(error.into()),
     }
     let record = directory.join(OUTPUT_RECORD);
-    if let Some(name) = recorded_output(&record)? {
-        return Ok(name);
+    let source = Url::parse(source)?;
+    let mut progress = MediaProgress::default();
+    loop {
+        if let Some(name) = recorded_output(&record)? {
+            return Ok(name);
+        }
+        let rate = || {
+            controls
+                .traffic
+                .map_or(0, crate::traffic::Meter::external_rate)
+        };
+        let current = rate();
+        let mut command = download_command(selection, directory, controls.proxy)?;
+        if current > 0 {
+            command.arg(format!("--limit-rate={current}"));
+        }
+        let result = run(
+            &mut command,
+            &source,
+            || {
+                controls.check_stream()?;
+                if rate() != current {
+                    return Err(RateChanged.into());
+                }
+                Ok(())
+            },
+            |line| progress.update(line, controls),
+        );
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<RateChanged>())
+        {
+            continue;
+        }
+        result?;
+        return recorded_output(&record)?
+            .ok_or_else(|| "yt-dlp did not report a completed file".into());
     }
-    let mut command = command();
+}
+
+#[derive(Debug)]
+struct RateChanged;
+
+impl std::fmt::Display for RateChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Download limit changed")
+    }
+}
+
+impl Error for RateChanged {}
+
+#[derive(Default)]
+struct MediaProgress(std::collections::BTreeMap<String, u64>);
+
+impl MediaProgress {
+    fn update(&mut self, line: &str, controls: &Controls<'_>) {
+        let Some(progress) = line
+            .strip_prefix("SHELTER_PROGRESS ")
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
+        else {
+            return;
+        };
+        let (Some(bytes), Some(file)) = (
+            progress["downloaded_bytes"].as_u64(),
+            progress["filename"].as_str(),
+        ) else {
+            return;
+        };
+        let before = self.0.insert(file.to_owned(), bytes);
+        if let (Some(before), Some(meter)) = (before, controls.traffic) {
+            meter.observe_download(bytes.saturating_sub(before));
+        }
+        let accumulated = self.0.values().sum::<u64>().saturating_sub(bytes);
+        let total = progress["total_bytes"]
+            .as_u64()
+            .or_else(|| progress["total_bytes_estimate"].as_u64());
+        controls.progress(accumulated + bytes, total.map(|total| accumulated + total));
+    }
+}
+
+fn download_command(
+    selection: &Selection,
+    directory: &Path,
+    proxy: Option<&Url>,
+) -> Result<Command> {
+    let mut command = command(proxy);
     command.current_dir(directory).args([
         "--continue",
         "--no-overwrites",
@@ -215,25 +347,7 @@ pub fn download(
             command.args(["-f", "ba/b", "-x", "--audio-format", "mp3"]);
         }
     }
-    command.args(["--", source]);
-    run(
-        &mut command,
-        || controls.check_stream(),
-        |line| {
-            if let Some(progress) = line
-                .strip_prefix("SHELTER_PROGRESS ")
-                .and_then(|json| serde_json::from_str::<Value>(json).ok())
-            {
-                if let Some(bytes) = progress["downloaded_bytes"].as_u64() {
-                    let total = progress["total_bytes"]
-                        .as_u64()
-                        .or_else(|| progress["total_bytes_estimate"].as_u64());
-                    controls.progress(bytes, total);
-                }
-            }
-        },
-    )?;
-    recorded_output(&record)?.ok_or_else(|| "yt-dlp did not report a completed file".into())
+    Ok(command)
 }
 
 fn recorded_output(record: &Path) -> Result<Option<String>> {
@@ -242,22 +356,101 @@ fn recorded_output(record: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let directory = record
+        .parent()
+        .expect("media staging directory")
+        .canonicalize()?;
     for line in content.lines().rev() {
         if let Ok(path) = serde_json::from_str::<String>(line) {
-            let name = Path::new(&path)
-                .strip_prefix(".")
-                .ok()
-                .and_then(Path::to_str)
-                .unwrap_or(&path);
-            if safe_filename(name)
-                && record
-                    .with_file_name(name)
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_file())
+            let path = directory.join(path);
+            if let Some(name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| safe_filename(name))
             {
-                return Ok(Some(name.into()));
+                if path
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .as_ref()
+                    == Some(&directory)
+                    && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                {
+                    return Ok(Some(name.into()));
+                }
             }
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    #[test]
+    #[ignore = "requires yt-dlp and FFmpeg on PATH"]
+    fn previews_and_extracts_audio_from_a_local_source() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source =
+            Url::parse(&format!("http://{}/tone.wav", server.local_addr().unwrap())).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("shelter-audio-{}", gtk::glib::uuid_string_random()));
+        fs::create_dir(&root).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let paused = (Mutex::new(false), Condvar::new());
+        let (updates, _receiver) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let preview = preview(&source, &cancelled, None).unwrap();
+                assert!(!preview.title.is_empty());
+                let selection = Selection { title: preview.title, format: Format::Mp3 };
+                let mut job = crate::direct::Job::new(&source, root.clone(), false, false).with_media(selection);
+                let store = root.join("records");
+                job.save(&store).unwrap();
+                let meter = crate::traffic::Meter::new(1024 * 1024);
+                let _lease = meter.register(true);
+                crate::direct::download(
+                    &mut job, &store, &Default::default(), false,
+                    &Controls {
+                        cancelled: &cancelled,
+                        paused: &paused,
+                        updates: &updates,
+                        yield_when_paused: true,
+                        traffic: Some(&meter),
+                        torrent: None,
+                        proxy: None,
+                    },
+                ).map_err(|error| error.to_string())
+            });
+            let mut body = Vec::from(&b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0"[..]);
+            body.resize(16_044, 0);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !worker.is_finished() && Instant::now() < deadline {
+                if let Ok((mut stream, _)) = server.accept() {
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut request = [0; 8192];
+                    let received = stream.read(&mut request).unwrap();
+                    if received > 0 {
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                        if !request.starts_with(b"HEAD ") {
+                            stream.write_all(&body).unwrap();
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !worker.is_finished() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            worker.join().unwrap()
+        }).unwrap();
+        assert_eq!(result.extension().unwrap(), "mp3");
+        assert!(fs::metadata(result).unwrap().len() > 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

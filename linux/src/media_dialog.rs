@@ -78,6 +78,8 @@ pub fn show(queue: &Rc<Queue>) {
         download,
         #[strong]
         busy,
+        #[weak]
+        queue,
         #[strong]
         selection,
         move |lookup| {
@@ -89,6 +91,13 @@ pub fn show(queue: &Rc<Queue>) {
                 status.set_text("Enter a valid HTTP or HTTPS URL.");
                 return;
             }
+            let proxy = match queue.network().and_then(|settings| settings.proxy_url()) {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    status.set_text(&error.to_string());
+                    return;
+                }
+            };
             lookup.set_sensitive(false);
             url.set_sensitive(false);
             download.set_sensitive(false);
@@ -96,10 +105,11 @@ pub fn show(queue: &Rc<Queue>) {
             status.set_text("Looking up formats…");
             busy.set(true);
             let worker_cancelled = cancelled.clone();
+            let default_format = queue.media_format();
             let worker_source = source.clone();
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
-                let result = media::preview(&worker_source, &worker_cancelled)
+                let result = media::preview(&worker_source, &worker_cancelled, proxy.as_ref())
                     .map_err(|error| error.to_string());
                 let _ = sender.send(result);
             });
@@ -145,6 +155,7 @@ pub fn show(queue: &Rc<Queue>) {
                                     .map(|(_, label)| label.as_str())
                                     .collect();
                                 formats.set_model(Some(&gtk::StringList::new(&labels)));
+                                formats.set_selected(default_format);
                                 formats.set_visible(true);
                                 status.set_text(&preview.title);
                                 *selection.borrow_mut() = Some((source.clone(), preview));

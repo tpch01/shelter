@@ -36,14 +36,24 @@ impl Mode {
 
 struct Budget {
     rate: u64,
+    direct: usize,
+    external: usize,
     available: f64,
     updated: Instant,
 }
 
 impl Budget {
+    fn share(&self) -> u64 {
+        if self.rate == 0 {
+            return 0;
+        }
+        let groups = self.external + usize::from(self.direct > 0);
+        (self.rate / groups.max(1) as u64).max(1)
+    }
+
     fn refill(&mut self, now: Instant) {
         self.available = (self.available
-            + now.saturating_duration_since(self.updated).as_secs_f64() * self.rate as f64)
+            + now.saturating_duration_since(self.updated).as_secs_f64() * self.share() as f64)
             .min(64.0 * 1024.0);
         self.updated = now;
     }
@@ -55,12 +65,28 @@ pub struct Meter {
     wake: Condvar,
 }
 
+pub struct Transfer<'a>(&'a Meter, bool);
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        let mut budget = self.0.budget.lock().unwrap();
+        if self.1 {
+            budget.external -= 1;
+        } else {
+            budget.direct -= 1;
+        }
+        self.0.wake.notify_all();
+    }
+}
+
 impl Meter {
     pub fn new(rate: u64) -> Self {
         Self {
             received: AtomicU64::new(0),
             budget: Mutex::new(Budget {
                 rate,
+                direct: 0,
+                external: 0,
                 available: 0.0,
                 updated: Instant::now(),
             }),
@@ -80,8 +106,21 @@ impl Meter {
         self.received.load(Ordering::Relaxed)
     }
 
-    pub fn rate(&self) -> u64 {
-        self.budget.lock().unwrap().rate
+    pub fn register(&self, external: bool) -> Transfer<'_> {
+        let mut budget = self.budget.lock().unwrap();
+        if external {
+            budget.external += 1;
+        } else {
+            budget.direct += 1;
+        }
+        budget.available = 0.0;
+        budget.updated = Instant::now();
+        self.wake.notify_all();
+        Transfer(self, external)
+    }
+
+    pub fn external_rate(&self) -> u64 {
+        self.budget.lock().unwrap().share()
     }
 
     pub fn observe_download(&self, bytes: u64) {
@@ -94,7 +133,8 @@ impl Meter {
         let mut budget = self.budget.lock().unwrap();
         while remaining > 0.0 {
             check()?;
-            if budget.rate == 0 {
+            let rate = budget.share();
+            if rate == 0 {
                 break;
             }
             budget.refill(Instant::now());
@@ -102,8 +142,8 @@ impl Meter {
             budget.available -= grant;
             remaining -= grant;
             if remaining > 0.0 {
-                let wait = Duration::from_secs_f64(remaining / budget.rate as f64)
-                    .min(Duration::from_millis(50));
+                let wait =
+                    Duration::from_secs_f64(remaining / rate as f64).min(Duration::from_millis(50));
                 budget = self.wake.wait_timeout(budget, wait).unwrap().0;
             }
         }
