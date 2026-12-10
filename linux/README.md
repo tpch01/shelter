@@ -17,6 +17,13 @@ destination conflict handling as direct downloads.
 Set the default media format and the default number of HTTP connections in
 **Preferencias de descarga…**.
 
+The **Application** preferences control the color scheme, initial download
+and torrent folders, temporary files, and completion notifications. Temporary
+and destination folders must share a filesystem so Shelter can publish a
+completed download atomically. Existing jobs retain their staging location.
+On Linux, Shelter can start at login and request that the session stay awake
+while transfers run.
+
 **Añadir torrent o magnet…** previews the contents of a local `.torrent`,
 a torrent URL, or a magnet. Choose files, sequential mode, and which trackers
 to use before queuing. The active torrent's row menu shows trackers and can

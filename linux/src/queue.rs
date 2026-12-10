@@ -1,6 +1,6 @@
 use crate::{
-    direct, estimate_remaining, history, network, parse_request_headers, report_error, tags,
-    torrent, traffic, ui, Update,
+    direct, estimate_remaining, history, network, parse_request_headers, preferences, report_error,
+    tags, torrent, traffic, ui, Update,
 };
 use adw::prelude::*;
 use gtk::glib;
@@ -240,6 +240,10 @@ pub struct Queue {
     details: Rc<ui::DetailsPane>,
     settings_path: PathBuf,
     settings: Cell<Settings>,
+    desktop_path: PathBuf,
+    desktop: RefCell<preferences::Settings>,
+    #[cfg(target_os = "linux")]
+    inhibitor: Cell<u32>,
     network_path: PathBuf,
     network: RefCell<Result<network::Settings, String>>,
     torrent_watch: RefCell<Option<gtk::gio::FileMonitor>>,
@@ -254,6 +258,12 @@ impl Queue {
     pub fn new(library: &ui::Library) -> Rc<Self> {
         let settings_path = glib::user_config_dir().join("shelter").join("queue.json");
         let network_path = settings_path.with_file_name("network.json");
+        let desktop_path = settings_path.with_file_name("desktop.json");
+        let desktop = preferences::Settings::load(&desktop_path).unwrap_or_else(|error| {
+            eprintln!("Could not read desktop preferences: {error}");
+            preferences::Settings::default()
+        });
+        desktop.appearance.apply();
         let network = network::Settings::load(&network_path).map_err(|error| error.to_string());
         let settings = Settings::load(&settings_path).unwrap_or_else(|error| {
             eprintln!("Could not load Shelter queue preferences: {error}");
@@ -267,6 +277,10 @@ impl Queue {
             details: library.details.clone(),
             settings_path,
             settings: Cell::new(settings),
+            desktop_path,
+            desktop: RefCell::new(desktop),
+            #[cfg(target_os = "linux")]
+            inhibitor: Cell::new(0),
             network_path,
             network: RefCell::new(network),
             torrent_watch: RefCell::default(),
@@ -340,7 +354,9 @@ impl Queue {
     }
 
     pub fn add(self: &Rc<Self>, job: direct::Job, headers: HeaderMap, start_paused: bool) {
-        self.enqueue(job, Some(headers), start_paused);
+        if let Err(error) = self.enqueue(job, Some(headers), start_paused) {
+            self.error("Could not save the new download", &error);
+        }
     }
 
     fn enqueue(
@@ -348,18 +364,18 @@ impl Queue {
         mut job: direct::Job,
         headers: Option<HeaderMap>,
         start_paused: bool,
-    ) {
+    ) -> io::Result<String> {
+        job.set_temporary_folder(&self.desktop.borrow().temporary)?;
         job.queue_state = if start_paused || (job.needs_headers && headers.is_none()) {
             direct::QueueState::Paused
         } else {
             direct::QueueState::Waiting
         };
-        if let Err(error) = job.save(&direct::store_path()) {
-            self.error("Could not save the new download", &error);
-            return;
-        }
+        job.save(&direct::store_path())?;
+        let id = job.id().to_owned();
         self.insert(job, headers);
         self.pump();
+        Ok(id)
     }
 
     fn insert(self: &Rc<Self>, job: direct::Job, headers: Option<HeaderMap>) {
@@ -453,6 +469,7 @@ impl Queue {
     }
 
     fn pump(self: &Rc<Self>) {
+        self.update_inhibitor();
         if self.closing.get() {
             return;
         }
@@ -481,6 +498,7 @@ impl Queue {
             let entry = entries[index].clone();
             drop(entries);
             self.start(&entry);
+            self.update_inhibitor();
         }
     }
 
@@ -641,8 +659,12 @@ impl Queue {
                 };
                 entry.job.borrow_mut().failure = Some(error.clone());
                 self.display(entry, status, &error.status());
+                if status == Status::Failed {
+                    self.notify(entry, "Download failed");
+                }
             }
             Finished::Completed(path) => {
+                self.notify(entry, "Download completed");
                 self.entries
                     .borrow_mut()
                     .retain(|candidate| !Rc::ptr_eq(candidate, entry));
@@ -1484,7 +1506,11 @@ impl Queue {
 
     fn redownload(self: &Rc<Self>, recipe: &direct::Recipe) {
         match recipe.fresh_job() {
-            Ok(job) => self.enqueue(job, None, !self.starts_automatically()),
+            Ok(job) => {
+                if let Err(error) = self.enqueue(job, None, !self.starts_automatically()) {
+                    self.error("Could not save the new download", &error);
+                }
+            }
             Err(error) => self.error("Could not retry the download", &error),
         }
     }
@@ -2334,6 +2360,56 @@ impl Queue {
             .map_err(|error| io::Error::other(error.clone()))
     }
 
+    pub fn desktop_settings(&self) -> preferences::Settings {
+        self.desktop.borrow().clone()
+    }
+
+    pub fn save_desktop_settings(&self, settings: preferences::Settings) -> io::Result<()> {
+        settings.save(&self.desktop_path)?;
+        settings.appearance.apply();
+        *self.desktop.borrow_mut() = settings;
+        self.update_inhibitor();
+        Ok(())
+    }
+
+    fn update_inhibitor(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.parent() {
+            let Some(app) = window.application() else {
+                return;
+            };
+            let active = self.desktop.borrow().prevent_suspend
+                && self
+                    .entries
+                    .borrow()
+                    .iter()
+                    .any(|entry| entry.status.get().holds_slot());
+            match (active, self.inhibitor.get()) {
+                (true, 0) => self.inhibitor.set(app.inhibit(
+                    Some(&window),
+                    gtk::ApplicationInhibitFlags::SUSPEND,
+                    Some("Transfers in progress"),
+                )),
+                (false, cookie) if cookie != 0 => {
+                    app.uninhibit(cookie);
+                    self.inhibitor.set(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn notify(&self, entry: &Entry, title: &str) {
+        if self.desktop.borrow().notifications {
+            if let Some(app) = self.parent().and_then(|window| window.application()) {
+                let notification = gtk::gio::Notification::new(title);
+                notification.set_body(Some(&entry.row.title()));
+                notification.set_default_action("app.show");
+                app.send_notification(Some(entry.job.borrow().id()), &notification);
+            }
+        }
+    }
+
     pub fn close_when_idle(self: &Rc<Self>, window: &adw::ApplicationWindow) -> glib::Propagation {
         let busy = self
             .entries
@@ -2465,6 +2541,8 @@ impl Queue {
             .title("Downloads")
             .build();
         let page = adw::PreferencesPage::new();
+        page.set_title("Downloads");
+        page.set_icon_name(Some("folder-download-symbolic"));
         let group = adw::PreferencesGroup::builder()
             .title("Download Queue")
             .build();
@@ -2520,6 +2598,7 @@ impl Queue {
         group.add(&media_format);
         page.add(&group);
         dialog.add(&page);
+        preferences::add_page(&dialog, self);
 
         let queue = self.clone();
         let changed = Rc::new(glib::clone!(
