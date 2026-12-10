@@ -923,9 +923,13 @@ impl Queue {
                 tone,
                 source: Some(job.source().into()),
                 destination: Some(job.directory.clone()),
-                kind: match crate::mediafire::share(&url::Url::parse(job.source()).ok()?) {
-                    Some(_) => "MediaFire",
-                    None => "Descarga directa",
+                kind: if job.media().is_some() {
+                    "Video y audio"
+                } else {
+                    match crate::mediafire::share(&url::Url::parse(job.source()).ok()?) {
+                        Some(_) => "MediaFire",
+                        None => "Descarga directa",
+                    }
                 },
                 amount: Some(
                     metrics.map_or_else(|| glib::format_size(0).to_string(), Metrics::amount),
@@ -963,13 +967,17 @@ impl Queue {
             .recipe
             .as_ref()
             .map(|recipe| recipe.source().to_owned());
-        let kind = match source
-            .as_ref()
-            .and_then(|source| url::Url::parse(source).ok())
-        {
-            Some(url) if crate::mediafire::share(&url).is_some() => "MediaFire",
-            Some(_) => "Descarga directa",
-            None => "Descarga",
+        let kind = if item.recipe.as_ref().is_some_and(direct::Recipe::is_media) {
+            "Video y audio"
+        } else {
+            match source
+                .as_ref()
+                .and_then(|source| url::Url::parse(source).ok())
+            {
+                Some(url) if crate::mediafire::share(&url).is_some() => "MediaFire",
+                Some(_) => "Descarga directa",
+                None => "Descarga",
+            }
         };
         let outcome = item.outcome();
         let (state, icon, tone) = match outcome {
@@ -2004,6 +2012,7 @@ impl Queue {
         content.append(&edit_tags);
         self.add_remove_actions(&popover, &content);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        append_window_action("Descargar video o audio…", "win.add-media");
         append_window_action("Gestionar etiquetas…", "win.manage-tags");
         append_window_action("Preferencias de descarga…", "win.preferences");
         popover.set_child(Some(&content));

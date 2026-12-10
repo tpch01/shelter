@@ -1,6 +1,9 @@
 use adw::prelude::*;
 mod direct;
+mod engine;
 mod history;
+mod media;
+mod media_dialog;
 mod mediafire;
 mod queue;
 mod tags;
@@ -106,6 +109,16 @@ fn build_ui(app: &adw::Application) {
     ui::action(&window, "preferences", &["<Primary>comma"], move || {
         settings_queue.show_preferences()
     });
+    ui::action(
+        &window,
+        "add-media",
+        &[],
+        glib::clone!(
+            #[weak]
+            queue,
+            move || media_dialog::show(&queue)
+        ),
+    );
     add.connect_clicked(glib::clone!(
         #[weak]
         window,
@@ -239,6 +252,28 @@ fn build_ui(app: &adw::Application) {
     ));
     gtk::prelude::GtkWindowExt::set_focus(&window, Some(add));
     window.present();
+}
+
+fn choose_download_folder(parent: &gtk::Window, selected: impl Fn(PathBuf) + 'static) {
+    let chooser = gtk::FileChooserNative::new(
+        Some("Choose Download Folder"),
+        Some(parent),
+        gtk::FileChooserAction::SelectFolder,
+        Some("Select"),
+        Some("Cancel"),
+    );
+    if let Some(folder) = glib::user_special_dir(glib::UserDirectory::Downloads) {
+        let _ = chooser.set_current_folder(Some(&gtk::gio::File::for_path(folder)));
+    }
+    chooser.connect_response(move |chooser, response| {
+        if response == gtk::ResponseType::Accept {
+            if let Some(folder) = chooser.file().and_then(|file| file.path()) {
+                selected(folder);
+            }
+        }
+        chooser.destroy();
+    });
+    chooser.show();
 }
 
 enum Update {
