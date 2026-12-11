@@ -875,29 +875,27 @@ impl Queue {
         input.grab_focus();
     }
 
-    pub fn manage_tags(self: &Rc<Self>) {
-        let Some(parent) = self.parent() else {
-            return;
-        };
+    fn manage_tags(self: &Rc<Self>, parent: &gtk::Window) {
         let names = self.tag_book.borrow().names();
         if names.is_empty() {
             report_error(
-                &parent,
-                "No Tags",
-                "Select a download and use Edit Tags to create a tag.",
+                parent,
+                "No hay etiquetas",
+                "Selecciona una descarga y usa «Editar etiquetas» para crear una.",
             );
             return;
         }
         let values = names.iter().map(String::as_str).collect::<Vec<_>>();
         let dialog = gtk::Dialog::builder()
-            .transient_for(&parent)
+            .transient_for(parent)
             .modal(true)
-            .title("Manage Tags")
+            .title("Gestionar etiquetas")
             .build();
-        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-        let delete = dialog.add_button("Remove From All Downloads", gtk::ResponseType::Other(1));
+        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+        let delete =
+            dialog.add_button("Quitar de todas las descargas", gtk::ResponseType::Other(1));
         delete.add_css_class("destructive-action");
-        dialog.add_button("Rename", gtk::ResponseType::Accept);
+        dialog.add_button("Renombrar", gtk::ResponseType::Accept);
         let area = dialog.content_area();
         area.set_spacing(10);
         area.set_margin_start(18);
@@ -905,11 +903,11 @@ impl Queue {
         area.set_margin_top(12);
         area.set_margin_bottom(12);
         let select = gtk::DropDown::from_strings(&values);
-        ui::accessible_label(&select, "Existing tag");
+        ui::accessible_label(&select, "Etiqueta existente");
         let input = gtk::Entry::builder()
-            .placeholder_text("New tag name")
+            .placeholder_text("Nuevo nombre")
             .build();
-        ui::accessible_label(&input, "New tag name");
+        ui::accessible_label(&input, "Nuevo nombre");
         let validation = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
@@ -1386,21 +1384,19 @@ impl Queue {
             ));
             content.append(&button);
         };
-        if anchor == row.upcast_ref::<gtk::Widget>() {
-            add(
-                "Details",
-                Box::new(|queue, row| queue.show_row_details(row)),
-            );
-        }
         add(
-            "Edit Tags…",
+            "Detalles",
+            Box::new(|queue, row| queue.show_row_details(row)),
+        );
+        add(
+            "Editar etiquetas…",
             Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
         );
         if self.find_transfer(row).is_some_and(|entry| {
             entry.job.borrow().is_torrent() && entry.status.get() == Status::Active
         }) {
             add(
-                "Torrent trackers…",
+                "Rastreadores del torrent…",
                 Box::new(|queue, row| {
                     let (Some(entry), Some(parent)) = (queue.find_transfer(row), queue.parent())
                     else {
@@ -1413,7 +1409,7 @@ impl Queue {
                 }),
             );
             add(
-                "Reannounce torrent",
+                "Volver a anunciar el torrent",
                 Box::new(|queue, row| {
                     if let Some(entry) = queue.find_transfer(row) {
                         if let Some(worker) = entry.worker.borrow().as_ref() {
@@ -1428,7 +1424,7 @@ impl Queue {
             .is_some_and(|entry| entry.job.borrow().is_torrent() && entry.status.get().can_start())
         {
             add(
-                "Edit torrent trackers…",
+                "Editar rastreadores…",
                 Box::new(|queue, row| {
                     let (Some(entry), Some(parent)) = (queue.find_transfer(row), queue.parent())
                     else {
@@ -1461,9 +1457,9 @@ impl Queue {
             );
         }
         for (label, action) in [
-            ("Open File", FileAction::Open),
-            ("Show in Folder", FileAction::Reveal),
-            ("Copy Source URL", FileAction::Copy),
+            ("Abrir archivo", FileAction::Open),
+            ("Mostrar en la carpeta", FileAction::Reveal),
+            ("Copiar enlace de origen", FileAction::Copy),
         ] {
             if action.available(&detail) {
                 add(
@@ -1474,10 +1470,10 @@ impl Queue {
         }
         if let Some(entry) = self.find_transfer(row) {
             for (label, action) in [
-                ("Pause", BatchAction::Pause),
-                ("Resume", BatchAction::Resume),
-                ("Cancel", BatchAction::Cancel),
-                ("Retry", BatchAction::Retry),
+                ("Pausar", BatchAction::Pause),
+                ("Reanudar", BatchAction::Resume),
+                ("Cancelar", BatchAction::Cancel),
+                ("Reintentar", BatchAction::Retry),
             ] {
                 if action.applies(entry.status.get()) {
                     add(
@@ -1491,24 +1487,53 @@ impl Queue {
                 }
             }
             add(
-                "Remove Entry",
+                "Quitar entrada",
                 Box::new(|queue, row| {
                     if let Some(entry) = queue.find_transfer(row) {
                         queue.remove_transfers(vec![entry], false);
                     }
                 }),
             );
+            if entry.pending_removal.get().is_none() {
+                add(
+                    "Mover archivo a la papelera…",
+                    Box::new(|queue, row| {
+                        if let Some(entry) = queue
+                            .find_transfer(row)
+                            .filter(|entry| entry.pending_removal.get().is_none())
+                        {
+                            queue.confirm_trash(vec![entry], vec![]);
+                        }
+                    }),
+                );
+            }
         } else if let Some(item) = self.find_history(row) {
             if let Some(recipe) = item.recipe {
                 add(
-                    "Download Again",
+                    "Volver a descargar",
                     Box::new(move |queue, _| queue.redownload(&recipe)),
                 );
             }
             add(
-                "Remove Entry",
+                "Quitar del historial",
                 Box::new(|queue, row| queue.remove_history(row)),
             );
+            if item.owned_file.is_some() {
+                add(
+                    "Mover archivo a la papelera…",
+                    Box::new(|queue, row| {
+                        let item = queue
+                            .history
+                            .borrow()
+                            .iter()
+                            .find(|item| &item.row == row && item.entry.owned_file.is_some())
+                            .cloned();
+                        if let Some(item) = item {
+                            queue.confirm_trash(vec![], vec![item]);
+                        }
+                    }),
+                );
+            }
         }
         popover.set_child(Some(&content));
         popover.popup();
@@ -1873,6 +1898,12 @@ impl Queue {
     pub fn attach_header(self: &Rc<Self>, library: &ui::Library) {
         let play = &library.play;
         let clear = &library.clear;
+        let clear_failed = &library.clear_failed;
+        let refresh_selection = Rc::new(self.attach_selection(library));
+        let refresh = refresh_selection.clone();
+        library
+            .list
+            .connect_selected_rows_changed(move |_| refresh());
         let queue = Rc::downgrade(self);
         play.connect_clicked(move |_| {
             if let Some(queue) = queue.upgrade() {
@@ -1884,10 +1915,35 @@ impl Queue {
                 queue.apply(action, true);
             }
         });
+        let playback = gtk::gio::Menu::new();
+        let mut playback_actions = Vec::new();
+        for (name, label, action) in [
+            ("pause-all", "_Pausar todas", BatchAction::Pause),
+            ("resume-all", "_Reanudar todas", BatchAction::Resume),
+        ] {
+            playback.append(Some(label), Some(&format!("win.{name}")));
+            let command = gtk::gio::SimpleAction::new(name, None);
+            command.set_enabled(false);
+            let queue = Rc::downgrade(self);
+            command.connect_activate(move |_, _| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.apply(action, true);
+                }
+            });
+            library.window.add_action(&command);
+            playback_actions.push(command);
+        }
+        play.set_menu_model(Some(&playback));
         let queue = Rc::downgrade(self);
         clear.connect_clicked(move |_| {
             if let Some(queue) = queue.upgrade() {
                 queue.apply_removal(RemoveAction::Completed);
+            }
+        });
+        let queue = Rc::downgrade(self);
+        clear_failed.connect_clicked(move |_| {
+            if let Some(queue) = queue.upgrade() {
+                queue.apply_removal(RemoveAction::Failed);
             }
         });
 
@@ -1903,6 +1959,8 @@ impl Queue {
                 play,
                 #[weak]
                 clear,
+                #[weak]
+                clear_failed,
                 #[weak]
                 rates,
                 #[upgrade_or]
@@ -1920,6 +1978,8 @@ impl Queue {
                     }
                     let can_pause = !queue.targets(BatchAction::Pause, true).is_empty();
                     let can_resume = !queue.targets(BatchAction::Resume, true).is_empty();
+                    playback_actions[0].set_enabled(can_pause);
+                    playback_actions[1].set_enabled(can_resume);
                     let (icon, label) = if can_pause {
                         ("media-playback-pause-symbolic", "Pausar descargas")
                     } else {
@@ -1938,6 +1998,10 @@ impl Queue {
                             .iter()
                             .any(|row| row.entry.outcome() == history::Outcome::Completed),
                     );
+                    if clear_failed.is_visible() {
+                        clear_failed.set_sensitive(queue.can_remove(RemoveAction::Failed));
+                    }
+                    refresh_selection();
                     let now = Instant::now();
                     let elapsed = now.duration_since(sample_at);
                     if elapsed >= Duration::from_millis(750) {
@@ -1978,6 +2042,121 @@ impl Queue {
             ),
         );
         self.attach_traffic_menu(&library.traffic);
+    }
+
+    fn attach_selection(self: &Rc<Self>, library: &ui::Library) -> impl Fn() + 'static {
+        let bar = &library.selection_bar;
+        let count = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        bar.pack_start(&count);
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        bar.pack_end(&controls);
+        let queue = Rc::downgrade(self);
+        let mut buttons = Vec::new();
+        for (action, icon, label) in [
+            (
+                BatchAction::Pause,
+                "media-playback-pause-symbolic",
+                "Pausar selección",
+            ),
+            (
+                BatchAction::Resume,
+                "media-playback-start-symbolic",
+                "Reanudar selección",
+            ),
+            (
+                BatchAction::Cancel,
+                "shelter-cancelled-symbolic",
+                "Cancelar selección",
+            ),
+            (
+                BatchAction::Retry,
+                "view-refresh-symbolic",
+                "Reintentar selección",
+            ),
+        ] {
+            let button = ui::icon_button(icon, label);
+            button.add_css_class("flat");
+            let queue = queue.clone();
+            button.connect_clicked(move |_| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.apply(action, false);
+                }
+            });
+            controls.append(&button);
+            buttons.push((button, action));
+        }
+        let model = gtk::gio::Menu::new();
+        model.append(
+            Some("_Detalles de la selección"),
+            Some("win.download-details"),
+        );
+        model.append(Some("_Editar etiquetas…"), Some("win.edit-selection-tags"));
+        ui::action(
+            &library.window,
+            "edit-selection-tags",
+            &[],
+            glib::clone!(
+                #[weak(rename_to = queue)]
+                self,
+                move || queue.edit_tags(queue.selected_actions())
+            ),
+        );
+        let mut removals = Vec::new();
+        for (action, name, label) in [
+            (
+                RemoveAction::Selected,
+                "remove-selection",
+                "_Quitar entradas",
+            ),
+            (
+                RemoveAction::Trash,
+                "trash-selection",
+                "_Mover archivos a la papelera…",
+            ),
+        ] {
+            let item = gtk::gio::MenuItem::new(Some(label), Some(&format!("win.{name}")));
+            item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+            model.append_item(&item);
+            let command = gtk::gio::SimpleAction::new(name, None);
+            let queue = queue.clone();
+            command.connect_activate(move |_, _| {
+                if let Some(queue) = queue.upgrade() {
+                    queue.apply_removal(action);
+                }
+            });
+            library.window.add_action(&command);
+            removals.push((command, action));
+        }
+        let more = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Más acciones para la selección")
+            .menu_model(&model)
+            .css_classes(["flat"])
+            .build();
+        ui::accessible_label(&more, "Más acciones para la selección");
+        controls.append(&more);
+        let bar = bar.downgrade();
+        let refresh = move || {
+            let (Some(queue), Some(bar)) = (queue.upgrade(), bar.upgrade()) else {
+                return;
+            };
+            let selected = queue.selected_rows().len();
+            bar.set_visible(selected > 1);
+            if selected > 1 {
+                count.set_text(&format!("{selected} seleccionadas"));
+                for (button, action) in &buttons {
+                    button.set_visible(!queue.targets(*action, false).is_empty());
+                }
+                for (command, action) in &removals {
+                    command.set_enabled(queue.can_remove(*action));
+                }
+            }
+        };
+        refresh();
+        refresh
     }
 
     fn attach_traffic_menu(self: &Rc<Self>, menu: &gtk::MenuButton) {
@@ -2103,149 +2282,6 @@ impl Queue {
         spin.grab_focus();
     }
 
-    pub fn actions(self: &Rc<Self>) -> gtk::MenuButton {
-        let menu = gtk::MenuButton::builder()
-            .icon_name("open-menu-symbolic")
-            .tooltip_text("Acciones de descarga")
-            .css_classes(["flat"])
-            .build();
-        ui::accessible_label(&menu, "Acciones de descarga");
-        let popover = gtk::Popover::new();
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        content.set_margin_top(6);
-        content.set_margin_bottom(6);
-        content.set_margin_start(6);
-        content.set_margin_end(6);
-        let append_window_action = |label, action| {
-            let button = gtk::Button::builder()
-                .label(label)
-                .action_name(action)
-                .css_classes(["flat"])
-                .build();
-            button.connect_clicked(glib::clone!(
-                #[weak]
-                popover,
-                move |_| popover.popdown()
-            ));
-            content.append(&button);
-            button
-        };
-        let actions = [
-            ("Pause Selected", BatchAction::Pause, false),
-            ("Resume Selected", BatchAction::Resume, false),
-            ("Cancel Selected", BatchAction::Cancel, false),
-            ("Retry Selected", BatchAction::Retry, false),
-            ("Pause All", BatchAction::Pause, true),
-            ("Resume All", BatchAction::Resume, true),
-        ];
-        let mut items = Vec::new();
-        for (index, (label, action, all)) in actions.into_iter().enumerate() {
-            if index == 4 {
-                content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-            }
-            let button = gtk::Button::with_label(label);
-            button.add_css_class("flat");
-            button.set_halign(gtk::Align::Fill);
-            let queue = Rc::downgrade(self);
-            button.connect_clicked(glib::clone!(
-                #[weak]
-                popover,
-                move |_| {
-                    popover.popdown();
-                    if let Some(queue) = queue.upgrade() {
-                        queue.apply(action, all);
-                    }
-                }
-            ));
-            items.push((button.clone(), action, all));
-            content.append(&button);
-        }
-        let queue = Rc::downgrade(self);
-        popover.connect_map(move |_| {
-            if let Some(queue) = queue.upgrade() {
-                for (button, action, all) in &items {
-                    button.set_sensitive(!queue.targets(*action, *all).is_empty());
-                }
-            }
-        });
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let details = append_window_action("Detalles de la selección", "win.download-details");
-        let edit_tags = gtk::Button::with_label("Edit Selected Tags…");
-        edit_tags.add_css_class("flat");
-        let queue = Rc::downgrade(self);
-        edit_tags.connect_clicked(glib::clone!(
-            #[weak]
-            popover,
-            move |_| {
-                popover.popdown();
-                if let Some(queue) = queue.upgrade() {
-                    queue.edit_tags(queue.selected_actions());
-                }
-            }
-        ));
-        let queue = Rc::downgrade(self);
-        popover.connect_map(glib::clone!(
-            #[weak]
-            edit_tags,
-            #[weak]
-            details,
-            move |_| {
-                let has_selection = queue
-                    .upgrade()
-                    .is_some_and(|queue| !queue.selected_actions().is_empty());
-                edit_tags.set_sensitive(has_selection);
-                details.set_sensitive(has_selection);
-            }
-        ));
-        content.append(&edit_tags);
-        self.add_remove_actions(&popover, &content);
-        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        append_window_action("Descargar video o audio…", "win.add-media");
-        append_window_action("Importar enlaces…", "win.import-links");
-        append_window_action("Añadir torrent o magnet…", "win.add-torrent");
-        append_window_action("Red y torrents…", "win.network");
-        append_window_action("Gestionar etiquetas…", "win.manage-tags");
-        append_window_action("Preferencias de descarga…", "win.preferences");
-        popover.set_child(Some(&content));
-        menu.set_popover(Some(&popover));
-        menu
-    }
-
-    fn add_remove_actions(self: &Rc<Self>, popover: &gtk::Popover, content: &gtk::Box) {
-        for (label, action) in [
-            ("Remove Selected Entries", RemoveAction::Selected),
-            ("Move Selected Files to Trash…", RemoveAction::Trash),
-            ("Clear Completed", RemoveAction::Completed),
-            ("Clear Failed", RemoveAction::Failed),
-        ] {
-            let button = gtk::Button::with_label(label);
-            button.add_css_class("flat");
-            let queue = Rc::downgrade(self);
-            button.connect_clicked(glib::clone!(
-                #[weak]
-                popover,
-                move |_| {
-                    popover.popdown();
-                    if let Some(queue) = queue.upgrade() {
-                        queue.apply_removal(action);
-                    }
-                }
-            ));
-            let queue = Rc::downgrade(self);
-            popover.connect_map(glib::clone!(
-                #[weak]
-                button,
-                move |_| {
-                    if let Some(queue) = queue.upgrade() {
-                        let (entries, history) = queue.removal_targets(action);
-                        button.set_sensitive(!entries.is_empty() || !history.is_empty());
-                    }
-                }
-            ));
-            content.append(&button);
-        }
-    }
-
     fn removal_targets(&self, action: RemoveAction) -> (Vec<Rc<Entry>>, Vec<HistoryRow>) {
         let selected = self.selected_rows();
         let contains = |row: &adw::ActionRow| {
@@ -2282,6 +2318,11 @@ impl Queue {
         (entries, history)
     }
 
+    fn can_remove(&self, action: RemoveAction) -> bool {
+        let (entries, history) = self.removal_targets(action);
+        !entries.is_empty() || !history.is_empty()
+    }
+
     fn apply_removal(self: &Rc<Self>, action: RemoveAction) {
         let (entries, history) = self.removal_targets(action);
         if entries.is_empty() && history.is_empty() {
@@ -2292,15 +2333,19 @@ impl Queue {
             self.remove_transfers(entries, false);
             return;
         }
+        self.confirm_trash(entries, history);
+    }
+
+    fn confirm_trash(self: &Rc<Self>, entries: Vec<Rc<Entry>>, history: Vec<HistoryRow>) {
         let Some(parent) = self.parent() else {
             return;
         };
         let dialog = gtk::MessageDialog::builder().transient_for(&parent).modal(true)
-            .text("Move selected download files to Trash?")
-            .secondary_text("Shelter will stop the selected transfers, move their files and partial files to Trash, and remove their entries.")
+            .text("¿Mover los archivos a la papelera?")
+            .secondary_text("Shelter detendrá las transferencias elegidas, moverá los archivos y las descargas parciales a la papelera y quitará sus entradas.")
             .build();
-        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-        let trash = dialog.add_button("Move to Trash", gtk::ResponseType::Accept);
+        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+        let trash = dialog.add_button("Mover a la papelera", gtk::ResponseType::Accept);
         trash.add_css_class("destructive-action");
         dialog.set_default_response(gtk::ResponseType::Cancel);
         let queue = self.clone();
@@ -2549,19 +2594,19 @@ impl Queue {
         let dialog = adw::PreferencesWindow::builder()
             .transient_for(&parent)
             .modal(true)
-            .title("Downloads")
+            .title("Preferencias")
+            .search_enabled(true)
             .build();
+        preferences::add_general_page(&dialog, self);
         let page = adw::PreferencesPage::new();
-        page.set_title("Downloads");
+        page.set_title("Descargas");
         page.set_icon_name(Some("folder-download-symbolic"));
-        let group = adw::PreferencesGroup::builder()
-            .title("Download Queue")
-            .build();
+        let group = adw::PreferencesGroup::builder().title("Cola").build();
         let settings = self.settings.get();
         let limit = gtk::SpinButton::with_range(1.0, f64::from(MAX_LIMIT), 1.0);
         limit.set_value(f64::from(settings.limit));
         let limit_row = adw::ActionRow::builder()
-            .title("Maximum active downloads")
+            .title("Máximo de descargas activas")
             .build();
         limit_row.add_suffix(&limit);
         limit_row.set_activatable_widget(Some(&limit));
@@ -2570,7 +2615,7 @@ impl Queue {
             .valign(gtk::Align::Center)
             .build();
         let auto_row = adw::ActionRow::builder()
-            .title("Start new downloads automatically")
+            .title("Iniciar automáticamente las nuevas descargas")
             .build();
         auto_row.add_suffix(&auto);
         auto_row.set_activatable_widget(Some(&auto));
@@ -2579,37 +2624,58 @@ impl Queue {
             .valign(gtk::Align::Center)
             .build();
         let clear_row = adw::ActionRow::builder()
-            .title("Remove newly completed downloads from the list")
-            .subtitle("Downloaded files are kept")
+            .title("Quitar de la lista las descargas completadas")
+            .subtitle("Se conservan los archivos descargados.")
             .build();
         clear_row.add_suffix(&clear);
         clear_row.set_activatable_widget(Some(&clear));
         group.add(&limit_row);
         group.add(&auto_row);
-        group.add(&clear_row);
         let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
         connections.set_valign(gtk::Align::Center);
         connections.set_value(f64::from(settings.connections));
         let connections_row = adw::ActionRow::builder()
-            .title("Connections per direct download")
-            .subtitle("Used on servers that support validated ranges")
+            .title("Conexiones por descarga directa")
+            .subtitle("Se aplica a servidores que permiten validar las descargas por partes.")
             .build();
         connections_row.add_suffix(&connections);
         connections_row.set_activatable_widget(Some(&connections));
         group.add(&connections_row);
         let media_format = adw::ComboRow::builder()
-            .title("Default media format")
+            .title("Formato multimedia predeterminado")
             .model(&gtk::StringList::new(&[
-                "Best video",
-                "Original audio",
-                "MP3 audio",
+                "Mejor video disponible",
+                "Audio original",
+                "Audio MP3",
             ]))
             .selected(settings.media_format)
             .build();
-        group.add(&media_format);
         page.add(&group);
+        preferences::add_folders(&dialog, &page, self);
+        let media = adw::PreferencesGroup::builder().title("Multimedia").build();
+        media.add(&media_format);
+        page.add(&media);
+        let history = adw::PreferencesGroup::builder()
+            .title("Historial y etiquetas")
+            .build();
+        history.add(&clear_row);
+        let tags = adw::ActionRow::builder()
+            .title("Gestionar etiquetas…")
+            .activatable(true)
+            .build();
+        tags.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        tags.connect_activated(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            #[weak]
+            dialog,
+            move |_| queue.manage_tags(dialog.upcast_ref())
+        ));
+        history.add(&tags);
+        page.add(&history);
         dialog.add(&page);
-        preferences::add_page(&dialog, self);
+        crate::network_dialog::add_page(&dialog, self);
+        preferences::add_browser_page(&dialog);
 
         let queue = self.clone();
         let changed = Rc::new(glib::clone!(
@@ -2637,7 +2703,10 @@ impl Queue {
                         queue.settings.set(updated);
                         queue.pump();
                     }
-                    Err(error) => queue.error("Could not save download preferences", &error),
+                    Err(error) => queue.error(
+                        "No se pudieron guardar las preferencias de descarga",
+                        &error,
+                    ),
                 }
             }
         ));

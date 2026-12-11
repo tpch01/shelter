@@ -4,39 +4,34 @@ use gtk::glib;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub fn show(queue: &Rc<Queue>) {
-    let Some(parent) = queue.parent() else {
-        return;
-    };
-    let dialog = adw::PreferencesWindow::builder()
-        .transient_for(&parent)
-        .modal(true)
-        .title("Network and Torrents")
+pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
+    let page = adw::PreferencesPage::builder()
+        .title("Red y torrents")
+        .icon_name("network-workgroup-symbolic")
         .build();
-    let page = adw::PreferencesPage::new();
-    let general = adw::PreferencesGroup::builder().title("Network").build();
+    let general = adw::PreferencesGroup::builder().title("Red").build();
     let network = queue.network();
     let settings = network.as_ref().cloned().unwrap_or_default();
-    let proxy = entry(&general, "HTTP proxy", &settings.proxy);
+    let proxy = entry(&general, "Proxy HTTP", &settings.proxy);
     let torrents = adw::PreferencesGroup::builder()
         .title("Torrents")
         .description(
-            "An empty interface uses the system route. A port of 0 selects an available port.",
+            "Deja la interfaz vacía para usar la ruta del sistema. El puerto 0 selecciona un puerto disponible.",
         )
         .build();
     let interface = entry(
         &torrents,
-        "Network interface (e.g. wg0)",
+        "Interfaz de red (p. ej., wg0)",
         &settings.torrent_interface,
     );
     let port = spin(
         &torrents,
-        "Incoming port",
+        "Puerto de entrada",
         f64::from(settings.torrent_port),
         65_535.0,
     );
     let upload = adw::ActionRow::builder()
-        .title("Allow torrent uploads")
+        .title("Permitir la subida en torrents")
         .build();
     let uploads = gtk::Switch::builder()
         .active(settings.torrent_uploads)
@@ -47,28 +42,28 @@ pub fn show(queue: &Rc<Queue>) {
     torrents.add(&upload);
     let upload_limit = spin(
         &torrents,
-        "Upload limit in KiB/s (0 = unlimited)",
+        "Límite de subida en KiB/s (0 = sin límite)",
         f64::from(settings.torrent_upload_kib),
         1_048_576.0,
     );
     let blocklist = browse(
         &torrents,
         dialog.upcast_ref(),
-        "IP blocklist file",
+        "Archivo de bloqueo de IP",
         &settings.blocklist,
         gtk::FileChooserAction::Open,
     );
     let watch = browse(
         &torrents,
         dialog.upcast_ref(),
-        "Import folder",
+        "Carpeta de importación",
         &settings.watch,
         gtk::FileChooserAction::SelectFolder,
     );
-    let privacy = adw::PreferencesGroup::builder().title("Privacy").build();
+    let privacy = adw::PreferencesGroup::builder().title("Privacidad").build();
     let source = adw::ActionRow::builder()
-        .title("Keep original links in history")
-        .subtitle("Needed to download the same item again from a completed entry.")
+        .title("Conservar los enlaces originales en el historial")
+        .subtitle("Permite volver a descargar un elemento desde su entrada completada.")
         .build();
     let keep_sources = gtk::Switch::builder()
         .active(!settings.omit_history_sources)
@@ -80,12 +75,10 @@ pub fn show(queue: &Rc<Queue>) {
     let save_group = adw::PreferencesGroup::new();
     let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
     if let Err(error) = network {
-        feedback.set_text(&format!(
-            "The saved network settings could not be read. {error}"
-        ));
+        feedback.set_text(&format!("No se pudo leer la configuración de red. {error}"));
         feedback.add_css_class("error");
     }
-    let save = gtk::Button::with_label("Apply");
+    let save = gtk::Button::with_label("Aplicar");
     save.add_css_class("suggested-action");
     save.set_halign(gtk::Align::End);
     save_group.add(&feedback);
@@ -111,7 +104,7 @@ pub fn show(queue: &Rc<Queue>) {
             match queue.save_network(settings) {
                 Ok(()) => {
                     feedback.remove_css_class("error");
-                    feedback.set_text("Settings saved. Resume affected downloads to use the new route or torrent settings.");
+                    feedback.set_text("Preferencias guardadas. Reanuda las descargas afectadas para aplicar los cambios de red o de torrents.");
                 }
                 Err(error) => {
                     feedback.set_text(&error.to_string());
@@ -120,7 +113,6 @@ pub fn show(queue: &Rc<Queue>) {
             }
         }
     ));
-    dialog.present();
 }
 
 fn entry(group: &adw::PreferencesGroup, title: &str, value: &str) -> adw::EntryRow {
@@ -165,8 +157,8 @@ pub(crate) fn browse(
                 Some(title),
                 Some(&parent),
                 action,
-                Some("Select"),
-                Some("Cancel"),
+                Some("Seleccionar"),
+                Some("Cancelar"),
             );
             chooser.connect_response(glib::clone!(
                 #[weak]
