@@ -1,15 +1,21 @@
 .shelter-table-heading {
-  background-color: @window_bg_color;
-  color: @window_fg_color;
+  background-color: @view_bg_color;
+  color: @view_fg_color;
   padding: 0 6px;
 }
 
 .shelter-table-heading > row > box.header {
-  min-height: 34px;
+  min-height: 32px;
 }
 
 .shelter-downloads > row > box.header > box.title > label.title {
   font-weight: 600;
+}
+
+.shelter-downloads > row > box.header {
+  min-height: 44px;
+  padding-top: 4px;
+  padding-bottom: 4px;
 }
 
 .shelter-downloads {
@@ -21,12 +27,7 @@
 }
 
 .shelter-downloads > row.shelter-striped-row:not(:selected):not(:hover):not(:active) {
-  background-color: alpha(@view_fg_color, 0.055);
-}
-
-.shelter-navigation-header windowtitle .title {
-  padding-left: 4px;
-  padding-right: 4px;
+  background-color: alpha(@view_fg_color, 0.065);
 }
 
 .shelter-status {
@@ -46,12 +47,9 @@
   color: @secondary_sidebar_fg_color;
 }
 
-.shelter-details-pane:dir(ltr) {
-  border-left: 1px solid @borders;
-}
-
-.shelter-details-pane:dir(rtl) {
-  border-right: 1px solid @borders;
+.shelter-details-pane headerbar {
+  background-color: @secondary_sidebar_bg_color;
+  color: @secondary_sidebar_fg_color;
 }
 
 .shelter-details-pane progressbar trough,
