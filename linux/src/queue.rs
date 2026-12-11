@@ -3,7 +3,7 @@ use crate::{
     tags, torrent, traffic, ui, Update,
 };
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -22,6 +22,12 @@ use std::time::{Duration, Instant};
 mod automation;
 
 const MAX_LIMIT: u32 = 16;
+const TRAFFIC_OPTIONS: [(traffic::Mode, &str); 4] = [
+    (traffic::Mode::Unlimited, "Sin límite"),
+    (traffic::Mode::Balanced, "Equilibrado · 25 MiB/s"),
+    (traffic::Mode::Quiet, "Silencioso · 5 MiB/s"),
+    (traffic::Mode::Custom, "Personalizado…"),
+];
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
@@ -240,6 +246,7 @@ pub struct Queue {
     stack: glib::WeakRef<gtk::Stack>,
     table_metadata: gtk::Box,
     traffic_selector: glib::WeakRef<gtk::MenuButton>,
+    traffic_mode: gio::SimpleAction,
     details_split: glib::WeakRef<adw::OverlaySplitView>,
     details: Rc<ui::DetailsPane>,
     settings_path: PathBuf,
@@ -279,6 +286,11 @@ impl Queue {
             stack: library.stack.downgrade(),
             table_metadata: library.table_metadata.clone(),
             traffic_selector: library.traffic.downgrade(),
+            traffic_mode: gio::SimpleAction::new_stateful(
+                "mode",
+                Some(glib::VariantTy::UINT32),
+                &0_u32.to_variant(),
+            ),
             details_split: library.details_split.downgrade(),
             details: library.details.clone(),
             settings_path,
@@ -957,15 +969,15 @@ impl Queue {
     }
 
     fn make_columns(self: &Rc<Self>, row: &adw::ActionRow) -> ui::RowColumns {
-        let more = ui::icon_button("view-more-symbolic", "Download Row Actions");
+        let more = ui::icon_button("view-more-symbolic", "Más acciones de la descarga");
         more.add_css_class("flat");
         let queue = Rc::downgrade(self);
         more.connect_clicked(glib::clone!(
             #[weak]
             row,
-            move |_| {
+            move |button| {
                 if let Some(queue) = queue.upgrade() {
-                    queue.context_menu(&row, row.upcast_ref(), None);
+                    queue.context_menu(&row, button.upcast_ref(), None);
                 }
             }
         ));
@@ -1354,41 +1366,38 @@ impl Queue {
         let Some(detail) = self.detail_for(row) else {
             return;
         };
-        let popover = gtk::Popover::new();
-        popover.set_parent(anchor);
-        popover.connect_closed(|popover| popover.unparent());
-        if let Some((x, y)) = location {
-            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x, y, 1, 1)));
-        }
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        content.set_margin_top(6);
-        content.set_margin_bottom(6);
-        content.set_margin_start(6);
-        content.set_margin_end(6);
+        let menu = gio::Menu::new();
+        let general = gio::Menu::new();
+        let files = gio::Menu::new();
+        let transfer = gio::Menu::new();
+        let removal = gio::Menu::new();
+        let actions = gio::SimpleActionGroup::new();
         let queue = Rc::downgrade(self);
-        let add = |label: &str, handler: RowAction| {
-            let button = gtk::Button::with_label(label);
-            button.add_css_class("flat");
+        let mut index = 0;
+        let mut add = |section: &gio::Menu, label: &str, handler: RowAction| {
+            let name = format!("item-{index}");
+            index += 1;
+            let action = gio::SimpleAction::new(&name, None);
             let queue = queue.clone();
-            button.connect_clicked(glib::clone!(
-                #[weak]
-                popover,
+            action.connect_activate(glib::clone!(
                 #[weak]
                 row,
-                move |_| {
-                    popover.popdown();
+                move |_, _| {
                     if let Some(queue) = queue.upgrade() {
                         handler(&queue, &row);
                     }
                 }
             ));
-            content.append(&button);
+            section.append(Some(label), Some(&format!("row.{name}")));
+            actions.add_action(&action);
         };
         add(
+            &general,
             "Detalles",
             Box::new(|queue, row| queue.show_row_details(row)),
         );
         add(
+            &general,
             "Editar etiquetas…",
             Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
         );
@@ -1396,6 +1405,7 @@ impl Queue {
             entry.job.borrow().is_torrent() && entry.status.get() == Status::Active
         }) {
             add(
+                &general,
                 "Rastreadores del torrent…",
                 Box::new(|queue, row| {
                     let (Some(entry), Some(parent)) = (queue.find_transfer(row), queue.parent())
@@ -1409,6 +1419,7 @@ impl Queue {
                 }),
             );
             add(
+                &general,
                 "Volver a anunciar el torrent",
                 Box::new(|queue, row| {
                     if let Some(entry) = queue.find_transfer(row) {
@@ -1424,6 +1435,7 @@ impl Queue {
             .is_some_and(|entry| entry.job.borrow().is_torrent() && entry.status.get().can_start())
         {
             add(
+                &general,
                 "Editar rastreadores…",
                 Box::new(|queue, row| {
                     let (Some(entry), Some(parent)) = (queue.find_transfer(row), queue.parent())
@@ -1463,6 +1475,7 @@ impl Queue {
         ] {
             if action.available(&detail) {
                 add(
+                    &files,
                     label,
                     Box::new(move |queue, row| queue.file_action(row, action)),
                 );
@@ -1477,6 +1490,7 @@ impl Queue {
             ] {
                 if action.applies(entry.status.get()) {
                     add(
+                        &transfer,
                         label,
                         Box::new(move |queue, row| {
                             if let Some(entry) = queue.find_transfer(row) {
@@ -1487,6 +1501,7 @@ impl Queue {
                 }
             }
             add(
+                &removal,
                 "Quitar entrada",
                 Box::new(|queue, row| {
                     if let Some(entry) = queue.find_transfer(row) {
@@ -1496,6 +1511,7 @@ impl Queue {
             );
             if entry.pending_removal.get().is_none() {
                 add(
+                    &removal,
                     "Mover archivo a la papelera…",
                     Box::new(|queue, row| {
                         if let Some(entry) = queue
@@ -1510,16 +1526,19 @@ impl Queue {
         } else if let Some(item) = self.find_history(row) {
             if let Some(recipe) = item.recipe {
                 add(
+                    &transfer,
                     "Volver a descargar",
                     Box::new(move |queue, _| queue.redownload(&recipe)),
                 );
             }
             add(
+                &removal,
                 "Quitar del historial",
                 Box::new(|queue, row| queue.remove_history(row)),
             );
             if item.owned_file.is_some() {
                 add(
+                    &removal,
                     "Mover archivo a la papelera…",
                     Box::new(|queue, row| {
                         let item = queue
@@ -1535,7 +1554,18 @@ impl Queue {
                 );
             }
         }
-        popover.set_child(Some(&content));
+        for section in [&general, &files, &transfer, &removal] {
+            if section.n_items() > 0 {
+                menu.append_section(None, section);
+            }
+        }
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(anchor);
+        popover.insert_action_group("row", Some(&actions));
+        popover.connect_closed(|popover| popover.unparent());
+        if let Some((x, y)) = location {
+            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x, y, 1, 1)));
+        }
         popover.popup();
     }
 
@@ -2160,42 +2190,38 @@ impl Queue {
     }
 
     fn attach_traffic_menu(self: &Rc<Self>, menu: &gtk::MenuButton) {
-        let popover = gtk::Popover::new();
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        content.set_margin_start(6);
-        content.set_margin_end(6);
-        content.set_margin_top(6);
-        content.set_margin_bottom(6);
-        for (mode, label) in [
-            (traffic::Mode::Unlimited, "Sin límite"),
-            (traffic::Mode::Balanced, "Equilibrado · 25 MiB/s"),
-            (traffic::Mode::Quiet, "Silencioso · 5 MiB/s"),
-            (traffic::Mode::Custom, "Personalizado…"),
-        ] {
-            let item = gtk::Button::with_label(label);
-            item.add_css_class("flat");
-            let queue = Rc::downgrade(self);
-            item.connect_clicked(glib::clone!(
-                #[weak]
-                popover,
-                #[weak]
-                menu,
-                move |_| {
-                    popover.popdown();
-                    let Some(queue) = queue.upgrade() else {
-                        return;
-                    };
+        let model = gio::Menu::new();
+        for (index, (_, label)) in TRAFFIC_OPTIONS.iter().enumerate() {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(
+                Some("traffic.mode"),
+                Some(&(index as u32).to_variant()),
+            );
+            model.append_item(&item);
+        }
+        let actions = gio::SimpleActionGroup::new();
+        let queue = Rc::downgrade(self);
+        self.traffic_mode.connect_activate(glib::clone!(
+            #[weak]
+            menu,
+            move |_, target| {
+                let (Some(queue), Some(index)) =
+                    (queue.upgrade(), target.and_then(glib::Variant::get::<u32>))
+                else {
+                    return;
+                };
+                if let Some(&(mode, _)) = TRAFFIC_OPTIONS.get(index as usize) {
                     if mode == traffic::Mode::Custom {
                         queue.custom_traffic_dialog(&menu);
                     } else {
                         queue.select_traffic(&menu, mode, None);
                     }
                 }
-            ));
-            content.append(&item);
-        }
-        popover.set_child(Some(&content));
-        menu.set_popover(Some(&popover));
+            }
+        ));
+        actions.add_action(&self.traffic_mode);
+        menu.insert_action_group("traffic", Some(&actions));
+        menu.set_menu_model(Some(&model));
         self.refresh_traffic_label(menu);
     }
 
@@ -2218,6 +2244,11 @@ impl Queue {
 
     fn refresh_traffic_label(&self, menu: &gtk::MenuButton) {
         let settings = self.settings.get();
+        let index = TRAFFIC_OPTIONS
+            .iter()
+            .position(|(mode, _)| *mode == settings.traffic_mode)
+            .expect("each traffic mode has a menu entry");
+        self.traffic_mode.set_state(&(index as u32).to_variant());
         if settings.traffic_mode == traffic::Mode::Unlimited {
             menu.set_label("∞  Sin límite");
         } else {
@@ -2245,21 +2276,32 @@ impl Queue {
             .title("Límite de descarga")
             .transient_for(&window)
             .modal(true)
+            .use_header_bar(1)
+            .default_width(380)
             .build();
         dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
-        dialog.add_button("Aplicar", gtk::ResponseType::Accept);
+        dialog
+            .add_button("Aplicar", gtk::ResponseType::Accept)
+            .add_css_class("suggested-action");
         dialog.set_default_response(gtk::ResponseType::Accept);
         let spin = gtk::SpinButton::with_range(1.0, 1_048_576.0, 1.0);
         spin.set_value(f64::from(self.settings.get().custom_traffic_kib));
         spin.set_numeric(true);
+        spin.set_valign(gtk::Align::Center);
         ui::accessible_label(&spin, "Límite total de descarga en KiB por segundo");
         let area = dialog.content_area();
-        area.set_spacing(8);
+        area.set_margin_top(16);
         area.set_margin_start(16);
         area.set_margin_end(16);
         area.set_margin_bottom(16);
-        area.append(&gtk::Label::new(Some("Límite total de descarga (KiB/s)")));
-        area.append(&spin);
+        let limits = adw::PreferencesGroup::new();
+        let limit = adw::ActionRow::builder()
+            .title("Límite total")
+            .subtitle("KiB por segundo")
+            .build();
+        limit.add_suffix(&spin);
+        limits.add(&limit);
+        area.append(&limits);
         let queue = self.clone();
         dialog.connect_response(glib::clone!(
             #[weak]

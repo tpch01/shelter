@@ -65,7 +65,7 @@ impl Library {
         accessible_label(&list, "Descargas");
         enable_alternating_rows(&list);
         let add = icon_button("list-add-symbolic", "Agregar descarga");
-        add.add_css_class("suggested-action");
+        add.add_css_class("flat");
         let empty_add = gtk::Button::with_label("Agregar descarga");
         empty_add.add_css_class("suggested-action");
         empty_add.set_halign(gtk::Align::Center);
@@ -169,6 +169,7 @@ impl Library {
         let traffic = gtk::MenuButton::builder()
             .label("Sin límite")
             .tooltip_text("Modo de tráfico")
+            .has_frame(false)
             .valign(gtk::Align::Center)
             .build();
         accessible_label(&traffic, "Modo de tráfico");
@@ -222,7 +223,8 @@ impl Library {
         let sidebar_header = adw::HeaderBar::builder()
             .title_widget(&adw::WindowTitle::new("Shelter", ""))
             .show_end_title_buttons(false)
-            .css_classes(["flat", "shelter-navigation-header"])
+            .centering_policy(adw::CenteringPolicy::Loose)
+            .css_classes(["flat"])
             .build();
         let sidebar_search = gtk::ToggleButton::builder()
             .icon_name("edit-find-symbolic")
@@ -252,11 +254,13 @@ impl Library {
         accessible_label(&navigation, "Vistas de descargas");
         for (_, name, icon) in Filter::PAGES {
             let item = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            item.set_margin_top(8);
-            item.set_margin_bottom(8);
+            item.set_margin_top(6);
+            item.set_margin_bottom(6);
             item.set_margin_start(10);
             item.set_margin_end(10);
-            item.append(&gtk::Image::from_icon_name(icon));
+            let image = gtk::Image::from_icon_name(icon);
+            image.add_css_class("dim-label");
+            item.append(&image);
             let label = gtk::Label::builder().label(name).xalign(0.0).build();
             item.append(&label);
             navigation.append(&item);
@@ -531,7 +535,7 @@ pub struct Detail {
 }
 
 pub struct DetailsPane {
-    pub widget: gtk::Box,
+    pub widget: adw::ToolbarView,
     pub close: gtk::Button,
     pub primary: gtk::Button,
     pub more: gtk::Button,
@@ -565,17 +569,16 @@ pub struct DetailsPane {
 
 impl DetailsPane {
     fn new() -> Self {
-        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let widget = adw::ToolbarView::new();
         widget.add_css_class("shelter-details-pane");
         let header = adw::HeaderBar::builder()
             .title_widget(&adw::WindowTitle::new("Detalles", ""))
             .show_start_title_buttons(false)
-            .css_classes(["flat"])
             .build();
         let close = icon_button("go-previous-symbolic", "Volver a las descargas");
         close.add_css_class("flat");
         header.pack_start(&close);
-        widget.append(&header);
+        widget.add_top_bar(&header);
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
         body.set_margin_start(16);
@@ -583,18 +586,16 @@ impl DetailsPane {
         body.set_margin_top(12);
         body.set_margin_bottom(16);
         let identity = gtk::Box::new(gtk::Orientation::Vertical, 5);
-        identity.set_margin_start(16);
-        identity.set_margin_end(16);
-        identity.set_margin_top(6);
-        identity.set_margin_bottom(8);
         let name = detail_label();
-        name.add_css_class("title-2");
+        name.add_css_class("title-3");
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         name.set_lines(2);
         let origin = detail_label();
-        origin.add_css_class("caption-heading");
+        origin.add_css_class("caption");
+        origin.add_css_class("dim-label");
         let source = detail_label();
         source.add_css_class("dim-label");
+        source.add_css_class("caption");
         source.set_ellipsize(gtk::pango::EllipsizeMode::End);
         source.set_lines(2);
         source.set_hexpand(true);
@@ -616,8 +617,7 @@ impl DetailsPane {
         identity.append(&origin);
         identity.append(&source_line);
         identity.append(&tag_line);
-        widget.append(&identity);
-        widget.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.append(&identity);
 
         let state_block = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 5);
@@ -656,6 +656,7 @@ impl DetailsPane {
             .css_classes(["suggested-action"])
             .build();
         let more = icon_button("view-more-symbolic", "Más acciones de la descarga");
+        more.add_css_class("flat");
         actions.append(&primary);
         actions.append(&more);
         body.append(&actions);
@@ -693,7 +694,7 @@ impl DetailsPane {
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&scroll));
         toasts.set_vexpand(true);
-        widget.append(&toasts);
+        widget.set_content(Some(&toasts));
         Self {
             widget,
             close,
@@ -1067,8 +1068,8 @@ pub fn reveal_file(path: std::path::PathBuf, parent: Option<gtk::Window>) {
     });
 }
 
-const TABLE_WIDTHS: [i32; 5] = [120, 145, 112, 92, 83];
-const ROW_ACTIONS_WIDTH: i32 = 108;
+const TABLE_WIDTHS: [i32; 5] = [112, 128, 108, 83, 80];
+const ROW_ACTIONS_WIDTH: i32 = 76;
 const COMPACT_ACTIONS_WIDTH: i32 = 36;
 const COLUMN_GAP: i32 = 10;
 
