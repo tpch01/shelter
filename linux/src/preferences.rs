@@ -119,69 +119,41 @@ fn escape_exec(path: &str) -> String {
     escaped
 }
 
-pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
+pub fn add_general_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
     let page = adw::PreferencesPage::builder()
-        .title("Application")
+        .title("General")
         .icon_name("preferences-system-symbolic")
         .build();
-    let appearance = adw::PreferencesGroup::builder().title("Appearance").build();
+    let appearance = adw::PreferencesGroup::builder().title("Apariencia").build();
     let settings = queue.desktop_settings();
     let theme = adw::ComboRow::builder()
-        .title("Color scheme")
-        .model(&gtk::StringList::new(&["System", "Light", "Dark"]))
+        .title("Tema")
+        .model(&gtk::StringList::new(&["Del sistema", "Claro", "Oscuro"]))
         .selected(settings.appearance as u32)
         .build();
     appearance.add(&theme);
-    let folders = adw::PreferencesGroup::builder().title("Folders")
-        .description("Leave fields blank to use the default folder. The temporary folder must be on the destination’s filesystem.")
-        .build();
-    let downloads = network_dialog::browse(
-        &folders,
-        dialog.upcast_ref(),
-        "Downloads",
-        &settings.downloads,
-        gtk::FileChooserAction::SelectFolder,
-    );
-    let torrents = network_dialog::browse(
-        &folders,
-        dialog.upcast_ref(),
-        "Torrents",
-        &settings.torrents,
-        gtk::FileChooserAction::SelectFolder,
-    );
-    let temporary = network_dialog::browse(
-        &folders,
-        dialog.upcast_ref(),
-        "Temporary files",
-        &settings.temporary,
-        gtk::FileChooserAction::SelectFolder,
-    );
-    let behavior = adw::PreferencesGroup::builder().title("Desktop").build();
+    let behavior = adw::PreferencesGroup::builder().title("Escritorio").build();
     let notifications = toggle(
         &behavior,
-        "Notify when a download finishes or fails",
+        "Avisar al completar o fallar una descarga",
         settings.notifications,
     );
     #[cfg(target_os = "linux")]
     let inhibit = toggle(
         &behavior,
-        "Prevent suspension while downloading",
+        "Evitar la suspensión durante las descargas",
         settings.prevent_suspend,
     );
     #[cfg(target_os = "linux")]
-    let login = toggle(&behavior, "Open Shelter at login", launch_at_login());
-    let actions = adw::PreferencesGroup::new();
-    let message = gtk::Label::builder().xalign(0.0).wrap(true).build();
-    let save = gtk::Button::with_label("Apply");
-    save.add_css_class("suggested-action");
-    save.set_halign(gtk::Align::End);
-    actions.add(&message);
-    actions.add(&save);
-    for group in [&appearance, &folders, &behavior, &actions] {
-        page.add(group);
-    }
+    let login = toggle(
+        &behavior,
+        "Abrir Shelter al iniciar sesión",
+        launch_at_login(),
+    );
+    let (save, message) = apply_controls(&behavior, "Aplicar ajustes generales");
+    page.add(&appearance);
+    page.add(&behavior);
     dialog.add(&page);
-    add_browser_page(dialog);
     save.connect_clicked(glib::clone!(
         #[weak]
         queue,
@@ -192,14 +164,10 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
                     2 => Appearance::Dark,
                     _ => Appearance::System,
                 },
-                downloads: PathBuf::from(downloads.text().trim()),
-                torrents: PathBuf::from(torrents.text().trim()),
-                temporary: PathBuf::from(temporary.text().trim()),
                 notifications: notifications.is_active(),
                 #[cfg(target_os = "linux")]
                 prevent_suspend: inhibit.is_active(),
-                #[cfg(not(target_os = "linux"))]
-                prevent_suspend: false,
+                ..queue.desktop_settings()
             };
             let result = queue.save_desktop_settings(settings);
             #[cfg(target_os = "linux")]
@@ -210,18 +178,84 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
                     set_launch_at_login(login.is_active())
                 }
             });
-            match result {
-                Ok(()) => {
-                    message.remove_css_class("error");
-                    message.set_text("Preferences saved.");
-                }
-                Err(error) => {
-                    message.add_css_class("error");
-                    message.set_text(&error.to_string());
-                }
-            }
+            show_save_result(&message, result);
         }
     ));
+}
+
+pub fn add_folders(
+    dialog: &adw::PreferencesWindow,
+    page: &adw::PreferencesPage,
+    queue: &Rc<Queue>,
+) {
+    let settings = queue.desktop_settings();
+    let folders = adw::PreferencesGroup::builder().title("Carpetas")
+        .description("Deja los campos vacíos para usar las carpetas predeterminadas. La carpeta temporal debe estar en el mismo sistema de archivos que el destino.")
+        .build();
+    let downloads = network_dialog::browse(
+        &folders,
+        dialog.upcast_ref(),
+        "Carpeta de descargas",
+        &settings.downloads,
+        gtk::FileChooserAction::SelectFolder,
+    );
+    let torrents = network_dialog::browse(
+        &folders,
+        dialog.upcast_ref(),
+        "Carpeta de torrents",
+        &settings.torrents,
+        gtk::FileChooserAction::SelectFolder,
+    );
+    let temporary = network_dialog::browse(
+        &folders,
+        dialog.upcast_ref(),
+        "Carpeta temporal",
+        &settings.temporary,
+        gtk::FileChooserAction::SelectFolder,
+    );
+    let (save, message) = apply_controls(&folders, "Aplicar carpetas");
+    page.add(&folders);
+    save.connect_clicked(glib::clone!(
+        #[weak]
+        queue,
+        move |_| {
+            let settings = Settings {
+                downloads: PathBuf::from(downloads.text().trim()),
+                torrents: PathBuf::from(torrents.text().trim()),
+                temporary: PathBuf::from(temporary.text().trim()),
+                ..queue.desktop_settings()
+            };
+            show_save_result(&message, queue.save_desktop_settings(settings));
+        }
+    ));
+}
+
+fn apply_controls(group: &adw::PreferencesGroup, label: &str) -> (gtk::Button, gtk::Label) {
+    let message = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    let save = gtk::Button::with_label(label);
+    save.add_css_class("suggested-action");
+    save.set_halign(gtk::Align::End);
+    group.add(&message);
+    group.add(&save);
+    (save, message)
+}
+
+fn show_save_result(label: &gtk::Label, result: io::Result<()>) {
+    match result {
+        Ok(()) => {
+            label.remove_css_class("error");
+            label.set_text("Preferencias guardadas.");
+        }
+        Err(error) => {
+            label.add_css_class("error");
+            label.set_text(&error.to_string());
+        }
+    }
+    label.set_visible(true);
 }
 
 fn toggle(group: &adw::PreferencesGroup, title: &str, active: bool) -> gtk::Switch {
@@ -236,22 +270,20 @@ fn toggle(group: &adw::PreferencesGroup, title: &str, active: bool) -> gtk::Swit
     toggle
 }
 
-fn add_browser_page(dialog: &adw::PreferencesWindow) {
+pub fn add_browser_page(dialog: &adw::PreferencesWindow) {
     use shelter::browser::{Browser, PROGRAM};
     let page = adw::PreferencesPage::builder()
-        .title("Browsers")
+        .title("Integraciones")
         .icon_name("web-browser-symbolic")
         .build();
     let group = adw::PreferencesGroup::builder()
-        .title("Browser connection")
-        .description(
-            "Load the Shelter Downloads extension in your browser, then register its connection.",
-        )
+        .title("Navegadores")
+        .description("Carga la extensión Shelter Downloads en el navegador y registra su conexión.")
         .build();
     let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
     for browser in [Browser::Firefox, Browser::Chromium, Browser::Chrome] {
         let row = adw::ActionRow::builder().title(browser.label()).build();
-        let register = gtk::Button::with_label("Register");
+        let register = gtk::Button::with_label("Registrar");
         register.set_valign(gtk::Align::Center);
         row.add_suffix(&register);
         row.set_activatable_widget(Some(&register));
@@ -266,7 +298,7 @@ fn add_browser_page(dialog: &adw::PreferencesWindow) {
                     Ok(_) => {
                         feedback.remove_css_class("error");
                         feedback
-                            .set_text(&format!("Connection registered for {}.", browser.label()));
+                            .set_text(&format!("Conexión registrada para {}.", browser.label()));
                     }
                     Err(error) => {
                         feedback.add_css_class("error");

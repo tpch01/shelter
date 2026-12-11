@@ -255,7 +255,7 @@ fn join(links: &[Url]) -> String {
     links.iter().map(Url::as_str).collect::<Vec<_>>().join("\n")
 }
 
-fn is_torrent(url: &Url) -> bool {
+pub(crate) fn is_torrent(url: &Url) -> bool {
     torrent::is_magnet(url)
         || (matches!(url.scheme(), "file" | "http" | "https")
             && url.path().to_ascii_lowercase().ends_with(".torrent"))

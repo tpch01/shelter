@@ -110,7 +110,7 @@ fn build_ui(app: &adw::Application) {
     queue.attach_header(&library);
     queue.attach_details(&library);
     queue.watch_torrents();
-    library.sidebar_header.pack_end(&queue.actions());
+    ui::attach_main_menu(&library);
     ui::action(
         &window,
         "download-details",
@@ -132,40 +132,10 @@ fn build_ui(app: &adw::Application) {
             }
         }
     ));
-    ui::action(
-        &window,
-        "manage-tags",
-        &[],
-        glib::clone!(
-            #[weak]
-            queue,
-            move || queue.manage_tags()
-        ),
-    );
     let settings_queue = queue.clone();
     ui::action(&window, "preferences", &["<Primary>comma"], move || {
         settings_queue.show_preferences()
     });
-    ui::action(
-        &window,
-        "add-media",
-        &[],
-        glib::clone!(
-            #[weak]
-            queue,
-            move || media_dialog::show(&queue)
-        ),
-    );
-    ui::action(
-        &window,
-        "add-torrent",
-        &[],
-        glib::clone!(
-            #[weak]
-            queue,
-            move || torrent_dialog::show(&queue, None)
-        ),
-    );
     let open_input = gtk::gio::SimpleAction::new("open-input", Some(glib::VariantTy::STRING));
     ui::action(
         &window,
@@ -175,16 +145,6 @@ fn build_ui(app: &adw::Application) {
             #[weak]
             queue,
             move || import::show(&queue, "")
-        ),
-    );
-    ui::action(
-        &window,
-        "network",
-        &[],
-        glib::clone!(
-            #[weak]
-            queue,
-            move || network_dialog::show(&queue)
         ),
     );
     open_input.connect_activate(glib::clone!(
@@ -204,30 +164,59 @@ fn build_ui(app: &adw::Application) {
         queue,
         move |_| {
             let dialog = gtk::Dialog::builder()
-                .title("Add Download")
+                .title("Añadir descarga")
                 .transient_for(&window)
                 .modal(true)
                 .build();
-            dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-            dialog.add_button("Download", gtk::ResponseType::Accept);
+            dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+            dialog.add_button("Descargar", gtk::ResponseType::Accept)
+                .add_css_class("suggested-action");
             let entry = gtk::Entry::builder()
                 .placeholder_text("https://example.com/file.zip")
                 .activates_default(true)
                 .build();
-            ui::accessible_label(&entry, "Download URL");
-            entry.grab_focus();
+            ui::accessible_label(&entry, "Enlace directo");
             entry.set_margin_top(18);
             entry.set_margin_bottom(18);
             entry.set_margin_start(18);
             entry.set_margin_end(18);
             dialog.content_area().append(&entry);
+            gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&entry));
+            let formats = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            formats.set_margin_start(18);
+            formats.set_margin_end(18);
+            formats.set_margin_bottom(12);
+            let media = gtk::Button::with_label("Video o audio…");
+            let torrent = gtk::Button::with_label("Torrent o magnet…");
+            let import_links = gtk::Button::with_label("Importar enlaces…");
+            for button in [&media, &torrent, &import_links] {
+                button.add_css_class("flat");
+                formats.append(button);
+            }
+            media.connect_clicked(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_| {
+                let text = entry.text();
+                dialog.close();
+                media_dialog::show(&queue, text.trim());
+            }));
+            torrent.connect_clicked(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_| {
+                let text = entry.text();
+                let source = url::Url::parse(text.trim()).ok().filter(import::is_torrent);
+                dialog.close();
+                torrent_dialog::show(&queue, source.as_ref().map(url::Url::as_str));
+            }));
+            import_links.connect_clicked(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_| {
+                let text = entry.text();
+                dialog.close();
+                import::show(&queue, text.trim());
+            }));
+            dialog.content_area().append(&formats);
             let headers = gtk::TextView::builder()
                 .height_request(80)
                 .monospace(true)
                 .build();
-            ui::accessible_label(&headers, "Optional HTTP request headers");
+            ui::accessible_label(&headers, "Cabeceras HTTP opcionales");
             let headers_section = gtk::Expander::builder()
-                .label("Request headers (optional)")
+                .label("Cabeceras HTTP (opcional)")
                 .child(&headers)
                 .build();
             headers_section.set_margin_start(18);
@@ -240,11 +229,11 @@ fn build_ui(app: &adw::Application) {
             connection_row.set_margin_bottom(12);
             let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
             connections.set_value(f64::from(queue.download_connections()));
-            ui::accessible_label(&connections, "Connections when supported");
-            connection_row.append(&gtk::Label::new(Some("Connections when supported")));
+            ui::accessible_label(&connections, "Conexiones si el servidor lo permite");
+            connection_row.append(&gtk::Label::new(Some("Conexiones si el servidor lo permite")));
             connection_row.append(&connections);
             dialog.content_area().append(&connection_row);
-            let start_paused = gtk::CheckButton::with_label("Add paused");
+            let start_paused = gtk::CheckButton::with_label("Añadir en pausa");
             start_paused.set_active(!queue.starts_automatically());
             start_paused.set_margin_start(18);
             start_paused.set_margin_end(18);
@@ -267,11 +256,9 @@ fn build_ui(app: &adw::Application) {
                 move |dialog, response| {
                     if response == gtk::ResponseType::Accept {
                         let text = entry.text().to_string();
-                        if url::Url::parse(text.trim()).is_ok_and(|url| {
-                            torrent::is_magnet(&url) || url.path().to_ascii_lowercase().ends_with(".torrent")
-                        }) {
-                            torrent_dialog::show(&queue, Some(text.trim()));
+                        if url::Url::parse(text.trim()).is_ok_and(|url| import::is_torrent(&url)) {
                             dialog.close();
+                            torrent_dialog::show(&queue, Some(text.trim()));
                             return;
                         }
                         match url::Url::parse(&text) {
@@ -287,45 +274,29 @@ fn build_ui(app: &adw::Application) {
                                     }
                                 };
                                 if mediafire::share(&url).is_some() && !parsed_headers.is_empty() {
-                                    validation.set_text("Use a direct file URL to send custom headers with a MediaFire download.");
+                                    validation.set_text("Usa el enlace directo al archivo de MediaFire para enviar cabeceras personalizadas.");
                                     return;
                                 }
-                                let chooser = gtk::FileChooserNative::new(
-                                    Some("Choose Download Folder"),
-                                    Some(&window),
-                                    gtk::FileChooserAction::SelectFolder,
-                                    Some("Select"),
-                                    Some("Cancel"),
-                                );
                                 let folder = queue.desktop_settings().destination(false);
-                                let _ = chooser.set_current_folder(Some(&gtk::gio::File::for_path(folder)));
                                 let connections = connections.value_as_int() as u8;
                                 let paused = start_paused.is_active();
-                                chooser.connect_response(glib::clone!(
+                                choose_download_folder(window.upcast_ref(), folder, glib::clone!(
                                     #[weak]
                                     queue,
-                                    move |chooser, response| {
-                                        if response == gtk::ResponseType::Accept {
-                                            if let Some(folder) =
-                                                chooser.file().and_then(|file| file.path())
-                                            {
-                                                if let Some(mediafire::Share::Folder(key)) = mediafire::share(&url) {
-                                                    select_mediafire_files(key.to_owned(), folder, connections, paused, &queue);
-                                                } else {
-                                                    let job = direct::Job::new(&url, folder, !parsed_headers.is_empty(), false)
-                                                        .with_connections(connections);
-                                                    queue.add(job, parsed_headers.clone(), paused);
-                                                }
-                                            }
+                                    move |folder| {
+                                        if let Some(mediafire::Share::Folder(key)) = mediafire::share(&url) {
+                                            select_mediafire_files(key.to_owned(), folder, connections, paused, &queue);
+                                        } else {
+                                            let job = direct::Job::new(&url, folder, !parsed_headers.is_empty(), false)
+                                                .with_connections(connections);
+                                            queue.add(job, parsed_headers.clone(), paused);
                                         }
-                                        chooser.destroy();
                                     }
                                 ));
-                                chooser.show();
                             }
                             _ => {
                                 entry.add_css_class("error");
-                                validation.set_text("Enter a valid HTTP or HTTPS URL.");
+                                validation.set_text("Ingresa un enlace HTTP o HTTPS válido.");
                                 return;
                             }
                         }
@@ -346,11 +317,11 @@ fn choose_download_folder(
     selected: impl Fn(PathBuf) + 'static,
 ) {
     let chooser = gtk::FileChooserNative::new(
-        Some("Choose Download Folder"),
+        Some("Elegir carpeta de descarga"),
         Some(parent),
         gtk::FileChooserAction::SelectFolder,
-        Some("Select"),
-        Some("Cancel"),
+        Some("Seleccionar"),
+        Some("Cancelar"),
     );
     let _ = chooser.set_current_folder(Some(&gtk::gio::File::for_path(initial)));
     chooser.connect_response(move |chooser, response| {

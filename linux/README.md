@@ -6,7 +6,7 @@ files on servers that provide byte ranges and a strong ETag. Public MediaFire
 file and view links resolve to the download, and public folder links open a
 file picker that includes entries from subfolders.
 
-**Descargar video o audio…** in the sidebar menu uses `yt-dlp` to look up a
+**Video o audio…** under **Añadir descarga** uses `yt-dlp` to look up a
 single item's title and formats before adding it to the queue. You can keep the
 best available video, choose a specific resolution or audio stream, or extract
 audio as MP3. Install `yt-dlp` and `ffmpeg` in the application’s PATH. FFmpeg
@@ -15,16 +15,16 @@ Shelter resumes media fragments when the source and yt-dlp support it.
 Media files are published from a private staging directory using the same
 destination conflict handling as direct downloads.
 Set the default media format and the default number of HTTP connections in
-**Preferencias de descarga…**.
+**Preferencias → Descargas**.
 
-The **Application** preferences control the color scheme, initial download
-and torrent folders, temporary files, and completion notifications. Temporary
+**Preferencias → General** controls the color scheme and completion
+notifications. On Linux, Shelter can start at login and request that the
+session stay awake while transfers run. Set the initial download and torrent
+folders and the temporary folder in **Preferencias → Descargas**. Temporary
 and destination folders must share a filesystem so Shelter can publish a
 completed download atomically. Existing jobs retain their staging location.
-On Linux, Shelter can start at login and request that the session stay awake
-while transfers run.
 
-**Añadir torrent o magnet…** previews the contents of a local `.torrent`,
+**Torrent o magnet…** under **Añadir descarga** previews the contents of a local `.torrent`,
 a torrent URL, or a magnet. Choose files, sequential mode, and which trackers
 to use before queuing. The active torrent's row menu shows trackers and can
 reannounce. Pause the torrent to edit its trackers from the row menu.
@@ -47,9 +47,10 @@ range. Re-enter custom headers when prompted after a restart.
 
 Download preferences control the active download limit, whether new jobs start
 automatically, and whether completed entries are kept. Select several rows and
-use the actions menu to pause, resume, cancel, retry or remove them. **Pause All**
-and **Resume All** apply across the queue. **Clear Completed** and **Clear Failed**
-remove records while keeping their files.
+use the bar below the list to pause, resume, cancel, retry or remove them.
+The playback button's dropdown offers **Pausar todas** and **Reanudar todas**.
+The header's completed button and **Limpiar todas las fallidas** in the
+**Fallidas** view remove entries while keeping their files.
 
 Shelter keeps incomplete transfers in hidden partial files in the selected
 folder. **Keep Both** gives the new file a numbered name if the destination
@@ -63,7 +64,7 @@ Unlimited removes the cap, and Custom accepts a limit in KiB/s. Shelter divides
 the active cap between the HTTP budget and running external engines. yt-dlp
 restarts with its saved fragments when its share changes.
 
-**Red y torrents…** sets the HTTP proxy, torrent upload policy, upload cap,
+**Preferencias → Red y torrents** sets the HTTP proxy, torrent upload policy, upload cap,
 incoming port, network interface, IP blocklist, and import folder. The proxy
 accepts an HTTP endpoint without credentials. The blocklist accepts IPv4 and
 IPv6 addresses and CIDRs, one per line. A new `.torrent` in the import folder
@@ -81,8 +82,8 @@ policy pauses affected downloads until resumed.
 
 Request headers are kept in memory. The history and unfinished transfer
 records use private file permissions. The history can retain source URLs
-for downloading again, or omit them from new entries through **Red y
-torrents…**. Unfinished jobs keep their sources for recovery. The app
+for downloading again, or omit them from new entries through **Preferencias →
+Red y torrents**. Unfinished jobs keep their sources for recovery. The app
 suppresses raw engine diagnostics, which can contain URLs and tracker data.
 
 The table shows the name, status, transfer progress, source, speed, and creation
@@ -91,16 +92,17 @@ row menu. The other fields are available in the download details.
 
 The sidebar stays visible at every window size. Use the magnifying glass in
 its header to show or hide the search field, or press Esc to close it. The
-other header button opens the menu with download actions and preferences.
+other header button opens the main menu with preferences, keyboard shortcuts
+and information about Shelter.
 Use the sidebar to switch between download states.
 Select a download to open its details on the right. Copy the original link
 or edit tags from the panel. Activity shows the creation, first recorded start,
 and completion times when available. In narrow windows, details temporarily use
 the whole download area. Select several downloads and use **Detalles de la selección**
-in the menu to inspect them as a group. Right-click a row or press
-**Shift+F10** for its actions. In the download actions menu, **Edit Selected
-Tags** adds or removes tags in a batch. **Gestionar etiquetas** renames or removes
-tags throughout the list.
+in the selection bar's menu to inspect them as a group. Right-click a row or
+press **Shift+F10** for its actions. Use **Editar etiquetas…** in the selection
+bar's menu to update tags in a batch, or **Gestionar etiquetas…** in
+**Preferencias → Descargas** to rename or remove a tag throughout the list.
 
 Use **Ctrl/Cmd+N** to add a download, **Ctrl/Cmd+F** for search, and
 **Alt+Enter** for details on the current selection.
@@ -121,7 +123,7 @@ Run `make browser` to create unpacked extensions under `target/browser`.
 `PREFIX/share/shelter/browser`. In Firefox, load the Firefox manifest as a
 temporary add-on from **about:debugging → This Firefox**. In Chromium or
 Chrome, enable **Developer mode** under **Extensions** and load the Chromium
-directory unpacked. Register the connection from **Preferences → Browsers**
+directory unpacked. Register the connection from **Preferencias → Integraciones**
 or run `shelter-browser --install firefox`, `--install chromium` or
 `--install chrome` with the installed host executable. The extension adds
 **Download with Shelter** to the link context menu and can send the current

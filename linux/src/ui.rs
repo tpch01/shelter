@@ -44,8 +44,10 @@ pub struct Library {
     pub details_split: adw::OverlaySplitView,
     pub details: Rc<DetailsPane>,
     pub rates: gtk::Label,
-    pub play: gtk::Button,
+    pub play: adw::SplitButton,
     pub clear: gtk::Button,
+    pub clear_failed: gtk::Button,
+    pub selection_bar: gtk::ActionBar,
     pub traffic: gtk::MenuButton,
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
@@ -134,6 +136,11 @@ impl Library {
 
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        let clear_failed = icon_button("edit-clear-all-symbolic", "Limpiar todas las fallidas");
+        clear_failed.add_css_class("flat");
+        clear_failed.set_visible(false);
+        clear_failed.set_sensitive(false);
+        header.pack_start(&clear_failed);
 
         let rates = gtk::Label::builder()
             .label("↓ 0 KB/s     ↑ 0 KB/s")
@@ -145,13 +152,19 @@ impl Library {
 
         let row_actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         row_actions.set_valign(gtk::Align::Center);
-        let play = icon_button("media-playback-start-symbolic", "Reanudar descargas");
+        let play = adw::SplitButton::builder()
+            .icon_name("media-playback-start-symbolic")
+            .tooltip_text("Reanudar descargas")
+            .dropdown_tooltip("Acciones de la cola")
+            .build();
+        accessible_label(&play, "Reanudar descargas");
+        play.set_sensitive(false);
         let clear = icon_button("shelter-completed-symbolic", "Quitar entradas completadas");
         play.add_css_class("flat");
         clear.add_css_class("flat");
-        for control in [&add, &play, &clear] {
-            row_actions.append(control);
-        }
+        row_actions.append(&add);
+        row_actions.append(&play);
+        row_actions.append(&clear);
 
         let traffic = gtk::MenuButton::builder()
             .label("Sin límite")
@@ -188,6 +201,9 @@ impl Library {
         toolbar.set_hexpand(true);
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&narrow_controls);
+        let selection_bar = gtk::ActionBar::new();
+        selection_bar.set_visible(false);
+        toolbar.add_bottom_bar(&selection_bar);
         toolbar.set_content(Some(&table));
         let details = Rc::new(DetailsPane::new());
         let details_split = adw::OverlaySplitView::builder()
@@ -352,9 +368,12 @@ impl Library {
         navigation.connect_row_activated(glib::clone!(
             #[weak]
             list,
+            #[weak]
+            clear_failed,
             move |_, row| {
                 if let Some((filter, _, _)) = Filter::PAGES.get(row.index() as usize) {
                     selected.set(*filter);
+                    clear_failed.set_visible(*filter == Filter::Failed);
                     list.invalidate_filter();
                 }
             }
@@ -393,6 +412,8 @@ impl Library {
             rates,
             play,
             clear,
+            clear_failed,
+            selection_bar,
             traffic,
             stack,
             list,
@@ -427,6 +448,65 @@ pub fn action(
     if let Some(app) = window.application() {
         app.set_accels_for_action(&format!("win.{name}"), keys);
     }
+}
+
+pub fn attach_main_menu(library: &Library) {
+    let model = gtk::gio::Menu::new();
+    for (label, action) in [
+        ("_Preferencias…", "win.preferences"),
+        ("_Atajos de teclado", "win.show-help-overlay"),
+        ("A_cerca de Shelter", "win.about"),
+    ] {
+        model.append(Some(label), Some(action));
+    }
+    let menu = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Menú principal")
+        .menu_model(&model)
+        .css_classes(["flat"])
+        .build();
+    accessible_label(&menu, "Menú principal");
+    library.sidebar_header.pack_end(&menu);
+    let window = &library.window;
+    let overlay: gtk::ShortcutsWindow =
+        gtk::Builder::from_string(include_str!("../data/shortcuts.ui"))
+            .object("shortcuts")
+            .expect("Shelter keyboard shortcuts");
+    window.set_help_overlay(Some(&overlay));
+    if let Some(app) = window.application() {
+        app.set_accels_for_action("win.show-help-overlay", &["<Primary>question"]);
+    }
+    action(
+        window,
+        "main-menu",
+        &["F10"],
+        glib::clone!(
+            #[weak]
+            menu,
+            move || menu.popup()
+        ),
+    );
+    action(
+        window,
+        "about",
+        &[],
+        glib::clone!(
+            #[weak]
+            window,
+            move || {
+                adw::AboutWindow::builder()
+                    .transient_for(&window)
+                    .modal(true)
+                    .application_name("Shelter")
+                    .application_icon(crate::APP_ID)
+                    .version(env!("CARGO_PKG_VERSION"))
+                    .website("https://github.com/tpch01/shelter")
+                    .license_type(gtk::License::Gpl30Only)
+                    .build()
+                    .present();
+            }
+        ),
+    );
 }
 
 pub struct Detail {

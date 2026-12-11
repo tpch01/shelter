@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use url::Url;
 
-pub fn show(queue: &Rc<Queue>) {
+pub fn show(queue: &Rc<Queue>, initial: &str) {
     let Some(parent) = queue.parent() else {
         return;
     };
@@ -28,6 +28,7 @@ pub fn show(queue: &Rc<Queue>) {
     content.set_margin_end(18);
     content.set_margin_bottom(18);
     let url = gtk::Entry::builder().placeholder_text("https://…").build();
+    url.set_text(initial);
     ui::accessible_label(&url, "Media URL");
     let lookup = gtk::Button::with_label("Look Up Formats");
     let source = gtk::Box::new(gtk::Orientation::Horizontal, 6);
