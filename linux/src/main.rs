@@ -167,87 +167,111 @@ fn build_ui(app: &adw::Application) {
                 .title("Añadir descarga")
                 .transient_for(&window)
                 .modal(true)
+                .use_header_bar(1)
+                .default_width(460)
                 .build();
             dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
             dialog.add_button("Descargar", gtk::ResponseType::Accept)
                 .add_css_class("suggested-action");
-            let entry = gtk::Entry::builder()
-                .placeholder_text("https://example.com/file.zip")
+            let content = dialog.content_area();
+            content.set_spacing(12);
+            content.set_margin_top(18);
+            content.set_margin_bottom(18);
+            content.set_margin_start(18);
+            content.set_margin_end(18);
+            let source = adw::PreferencesGroup::new();
+            let entry = adw::EntryRow::builder()
+                .title("Enlace directo")
+                .input_purpose(gtk::InputPurpose::Url)
                 .activates_default(true)
                 .build();
-            ui::accessible_label(&entry, "Enlace directo");
-            entry.set_margin_top(18);
-            entry.set_margin_bottom(18);
-            entry.set_margin_start(18);
-            entry.set_margin_end(18);
-            dialog.content_area().append(&entry);
-            gtk::prelude::GtkWindowExt::set_focus(&dialog, Some(&entry));
-            let formats = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            formats.set_margin_start(18);
-            formats.set_margin_end(18);
-            formats.set_margin_bottom(12);
-            let media = gtk::Button::with_label("Video o audio…");
-            let torrent = gtk::Button::with_label("Torrent o magnet…");
-            let import_links = gtk::Button::with_label("Importar enlaces…");
-            for button in [&media, &torrent, &import_links] {
-                button.add_css_class("flat");
-                formats.append(button);
-            }
-            media.connect_clicked(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_| {
+            source.add(&entry);
+            content.append(&source);
+
+            let types = gtk::gio::Menu::new();
+            types.append(Some("Video o audio…"), Some("input.media"));
+            types.append(Some("Torrent o magnet…"), Some("input.torrent"));
+            types.append(Some("Importar enlaces…"), Some("input.import"));
+            let formats = gtk::MenuButton::builder()
+                .label("Otros tipos de descarga")
+                .menu_model(&types)
+                .has_frame(false)
+                .halign(gtk::Align::Start)
+                .build();
+            let actions = gtk::gio::SimpleActionGroup::new();
+            let media = gtk::gio::SimpleAction::new("media", None);
+            let torrent = gtk::gio::SimpleAction::new("torrent", None);
+            let import_links = gtk::gio::SimpleAction::new("import", None);
+            media.connect_activate(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_, _| {
                 let text = entry.text();
                 dialog.close();
                 media_dialog::show(&queue, text.trim());
             }));
-            torrent.connect_clicked(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_| {
+            torrent.connect_activate(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_, _| {
                 let text = entry.text();
                 let source = url::Url::parse(text.trim()).ok().filter(import::is_torrent);
                 dialog.close();
                 torrent_dialog::show(&queue, source.as_ref().map(url::Url::as_str));
             }));
-            import_links.connect_clicked(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_| {
+            import_links.connect_activate(glib::clone!(#[weak] dialog, #[weak] entry, #[weak] queue, move |_, _| {
                 let text = entry.text();
                 dialog.close();
                 import::show(&queue, text.trim());
             }));
-            dialog.content_area().append(&formats);
+            for action in [&media, &torrent, &import_links] {
+                actions.add_action(action);
+            }
+            formats.insert_action_group("input", Some(&actions));
+            content.append(&formats);
+
+            let options = adw::PreferencesGroup::new();
             let headers = gtk::TextView::builder()
-                .height_request(80)
                 .monospace(true)
+                .wrap_mode(gtk::WrapMode::Char)
+                .top_margin(8)
+                .bottom_margin(8)
+                .left_margin(12)
+                .right_margin(12)
                 .build();
             ui::accessible_label(&headers, "Cabeceras HTTP opcionales");
-            let headers_section = gtk::Expander::builder()
-                .label("Cabeceras HTTP (opcional)")
+            let headers_scroll = gtk::ScrolledWindow::builder()
                 .child(&headers)
+                .min_content_height(80)
                 .build();
-            headers_section.set_margin_start(18);
-            headers_section.set_margin_end(18);
-            headers_section.set_margin_bottom(12);
-            dialog.content_area().append(&headers_section);
-            let connection_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            connection_row.set_margin_start(18);
-            connection_row.set_margin_end(18);
-            connection_row.set_margin_bottom(12);
+            let headers_section = adw::ExpanderRow::builder()
+                .title("Cabeceras HTTP")
+                .build();
+            headers_section.add_row(&headers_scroll);
+            let connection_row = adw::ActionRow::builder()
+                .title("Conexiones")
+                .subtitle("Si el servidor lo permite")
+                .build();
             let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
             connections.set_value(f64::from(queue.download_connections()));
+            connections.set_valign(gtk::Align::Center);
             ui::accessible_label(&connections, "Conexiones si el servidor lo permite");
-            connection_row.append(&gtk::Label::new(Some("Conexiones si el servidor lo permite")));
-            connection_row.append(&connections);
-            dialog.content_area().append(&connection_row);
-            let start_paused = gtk::CheckButton::with_label("Añadir en pausa");
-            start_paused.set_active(!queue.starts_automatically());
-            start_paused.set_margin_start(18);
-            start_paused.set_margin_end(18);
-            start_paused.set_margin_bottom(12);
-            dialog.content_area().append(&start_paused);
+            connection_row.add_suffix(&connections);
+            let start_paused = adw::SwitchRow::builder()
+                .title("Añadir en pausa")
+                .active(!queue.starts_automatically())
+                .build();
+            options.add(&connection_row);
+            options.add(&start_paused);
+            options.add(&headers_section);
+            content.append(&options);
+
             let validation = gtk::Label::new(None);
             validation.add_css_class("error");
-            validation.set_margin_start(18);
-            validation.set_margin_end(18);
-            validation.set_margin_bottom(12);
             validation.set_xalign(0.0);
             validation.set_wrap(true);
-            dialog.content_area().append(&validation);
+            validation.set_visible(false);
+            content.append(&validation);
+            entry.connect_changed(glib::clone!(#[weak] validation, move |entry| {
+                entry.remove_css_class("error");
+                validation.set_visible(false);
+            }));
             dialog.set_default_response(gtk::ResponseType::Accept);
+            entry.grab_focus();
             dialog.connect_response(glib::clone!(
                 #[weak]
                 window,
@@ -270,11 +294,13 @@ fn build_ui(app: &adw::Application) {
                                     Ok(headers) => headers,
                                     Err(error) => {
                                         validation.set_text(&error);
+                                        validation.set_visible(true);
                                         return;
                                     }
                                 };
                                 if mediafire::share(&url).is_some() && !parsed_headers.is_empty() {
                                     validation.set_text("Usa el enlace directo al archivo de MediaFire para enviar cabeceras personalizadas.");
+                                    validation.set_visible(true);
                                     return;
                                 }
                                 let folder = queue.desktop_settings().destination(false);
@@ -297,6 +323,7 @@ fn build_ui(app: &adw::Application) {
                             _ => {
                                 entry.add_css_class("error");
                                 validation.set_text("Ingresa un enlace HTTP o HTTPS válido.");
+                                validation.set_visible(true);
                                 return;
                             }
                         }
