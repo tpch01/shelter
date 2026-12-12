@@ -35,10 +35,9 @@ ports. The configured upload limit is divided between active torrent workers. Pa
 and cancel preserve private engine state for a later retry. After completion,
 Shelter publishes the selected files without overwriting existing files.
 
-Torrent downloads use the patched `aria2-next` engine documented in
-`Vendor/TorrentRuntime/README.md`. Install a build for the host platform
-in Shelter’s PATH. See [the Linux build instructions](../Vendor/TorrentRuntime/README.md#linux).
-The macOS binaries already in the repository can be used for local development.
+Torrent downloads use a patched `aria2-next` engine. Follow the [torrent
+runtime build instructions](torrent-runtime/README.md) and install the binary
+in Shelter’s PATH.
 
 Pause closes the current stream when the worker can stop reading and frees
 a slot in the queue. When Shelter reopens, waiting jobs without custom headers
@@ -174,3 +173,9 @@ development tools (including `glib-compile-resources`). Run
 the binary, desktop entry and selected icon. Set `PREFIX` and `DESTDIR` to
 choose the installation layout. The GNOME desktop flow still needs validation
 on Fedora.
+
+## Smoke test
+
+Run `cargo build --locked` and then `python3 smoke.py` from this directory in a
+desktop session. The test starts Shelter with temporary data and exercises
+local downloads and CLI commands.
