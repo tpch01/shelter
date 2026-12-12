@@ -15,6 +15,8 @@ mod torrent;
 mod torrent_dialog;
 mod traffic;
 mod ui;
+mod vpn;
+mod vpn_dialog;
 use gtk::glib;
 use std::path::PathBuf;
 use std::sync::mpsc;

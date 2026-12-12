@@ -12,6 +12,7 @@ use url::Url;
 pub struct Settings {
     pub proxy: String,
     pub torrent_interface: String,
+    pub torrent_vpn: Option<String>,
     pub torrent_uploads: bool,
     pub torrent_upload_kib: u32,
     pub torrent_port: u16,
@@ -29,9 +30,17 @@ impl Settings {
         }
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path, previous: Option<&Self>) -> io::Result<()> {
         self.proxy_url()?;
-        if !self.torrent_interface.is_empty() {
+        if let Some(profile) = &self.torrent_vpn {
+            if !gtk::glib::uuid_string_is_valid(profile) {
+                return Err(io::Error::other(
+                    "El perfil VPN debe identificarse por su UUID.",
+                ));
+            }
+        } else if !self.torrent_interface.is_empty()
+            && previous.is_none_or(|previous| previous.torrent_interface != self.torrent_interface)
+        {
             interface_addresses(&self.torrent_interface)?;
         }
         if !self.blocklist.as_os_str().is_empty() {

@@ -4,6 +4,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::error::Error;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
@@ -85,6 +86,7 @@ pub struct Policy {
     pub upload_budget: Option<Arc<crate::traffic::Meter>>,
     pub proxy: Option<Url>,
     pub interface: Option<String>,
+    vpn: Option<String>,
     pub blocklist: PathBuf,
 }
 
@@ -98,9 +100,20 @@ impl Policy {
             proxy,
             interface: (!settings.torrent_interface.is_empty())
                 .then(|| settings.torrent_interface.clone()),
+            vpn: settings.torrent_vpn.clone(),
             blocklist: settings.blocklist.clone(),
         }
     }
+    fn check_vpn(&self) -> io::Result<()> {
+        if let Some(profile) = &self.vpn {
+            let interface = self.interface.as_deref().ok_or_else(|| {
+                io::Error::other("Indica la interfaz de la VPN en Preferencias → Red.")
+            })?;
+            crate::vpn::check_device(profile, interface)?;
+        }
+        Ok(())
+    }
+
     fn upload_limit(&self) -> u64 {
         self.upload_budget
             .as_ref()
@@ -123,6 +136,8 @@ struct Daemon {
     url: String,
     token: String,
     binding: Option<(String, Vec<IpAddr>)>,
+    vpn: Option<String>,
+    vpn_checked: Cell<Instant>,
 }
 
 impl Daemon {
@@ -159,13 +174,19 @@ impl Daemon {
         use std::io::Write;
         writeln!(config, "rpc-secret={secret}")?;
         drop(config);
-        let binding = policy
-            .interface
-            .as_ref()
-            .map(|name| {
-                network::interface_addresses(name).map(|addresses| (name.clone(), addresses))
-            })
-            .transpose()?;
+        let offline_preview = preview && !network;
+        let binding = if offline_preview {
+            None
+        } else {
+            policy.check_vpn()?;
+            policy
+                .interface
+                .as_ref()
+                .map(|name| {
+                    network::interface_addresses(name).map(|addresses| (name.clone(), addresses))
+                })
+                .transpose()?
+        };
         let session = state.join("session");
         let mut command = Command::new("aria2-next");
         command
@@ -200,7 +221,7 @@ impl Daemon {
                 policy.upload_limit()
             ))
             .arg(format!("--max-overall-download-limit={download_rate}"));
-        if let Some(interface) = &policy.interface {
+        if let Some((interface, _)) = &binding {
             command.arg(format!("--bt-interface={interface}"));
             command.arg(format!("--interface={interface}"));
         }
@@ -239,6 +260,8 @@ impl Daemon {
             url: format!("http://127.0.0.1:{port}/jsonrpc"),
             token: format!("token:{secret}"),
             binding,
+            vpn: (!offline_preview).then(|| policy.vpn.clone()).flatten(),
+            vpn_checked: Cell::new(Instant::now()),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -300,6 +323,12 @@ impl Daemon {
                 .as_ref()
                 .is_ok_and(|addresses| addresses == expected)
             {
+                if let Some(profile) = &self.vpn {
+                    if self.vpn_checked.get().elapsed() >= Duration::from_secs(1) {
+                        crate::vpn::check_active(profile)?;
+                        self.vpn_checked.set(Instant::now());
+                    }
+                }
                 return Ok(());
             }
             return Err(format!(
@@ -358,6 +387,7 @@ pub fn load_source_metadata(
             .map_err(|_| "Choose a local torrent file")?;
         Some(load_local_metadata(&path)?)
     } else if matches!(source.scheme(), "http" | "https") {
+        policy.check_vpn()?;
         Some(encode_metadata(request_with_retry(
             source,
             &Default::default(),
@@ -696,6 +726,16 @@ mod tests {
         let result = local_magnet(&root);
         fs::remove_dir_all(&root).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn vpn_profile_requires_a_tunnel_interface_before_opening_a_torrent() {
+        let policy = Policy {
+            vpn: Some("aa1f76bc-a105-474d-b501-889ecf79948a".into()),
+            ..Policy::default()
+        };
+        let error = policy.check_vpn().unwrap_err();
+        assert!(error.to_string().contains("interfaz"));
     }
 
     fn local_magnet(root: &Path) -> Result<()> {

@@ -69,6 +69,23 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
         &settings.watch,
         gtk::FileChooserAction::SelectFolder,
     );
+    if cfg!(target_os = "linux") {
+        let vpn = adw::ActionRow::builder()
+            .title("VPN para torrents…")
+            .activatable(true)
+            .build();
+        vpn.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        vpn.connect_activated(glib::clone!(
+            #[weak]
+            dialog,
+            #[weak]
+            queue,
+            move |_| {
+                crate::vpn_dialog::show(&dialog, &queue);
+            }
+        ));
+        torrents.add(&vpn);
+    }
     let privacy = adw::PreferencesGroup::builder().title("Privacidad").build();
     let keep_sources = adw::SwitchRow::builder()
         .title("Conservar los enlaces originales en el historial")

@@ -2688,12 +2688,26 @@ impl Queue {
         self.settings.get().media_format
     }
 
+    pub fn pause_torrents(self: &Rc<Self>) {
+        let active = self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|entry| entry.status.get() == Status::Active && entry.job.borrow().is_torrent())
+            .cloned()
+            .collect::<Vec<_>>();
+        for entry in active {
+            self.pause(&entry);
+        }
+    }
+
     pub fn save_network(self: &Rc<Self>, settings: network::Settings) -> io::Result<bool> {
         let old = self.network().ok();
-        settings.save(&self.network_path)?;
+        settings.save(&self.network_path, old.as_ref())?;
         let route_changed = old.as_ref().is_some_and(|old| old.proxy != settings.proxy);
         let torrent_changed = old.as_ref().is_some_and(|old| {
             old.torrent_interface != settings.torrent_interface
+                || old.torrent_vpn != settings.torrent_vpn
                 || old.torrent_uploads != settings.torrent_uploads
                 || old.torrent_upload_kib != settings.torrent_upload_kib
                 || old.torrent_port != settings.torrent_port
