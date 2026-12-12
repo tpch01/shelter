@@ -3,7 +3,8 @@
   "name": "Shelter Downloads",
   "version": "0.1.0",
   "description": "Send a selected link or the current page to Shelter.",
-  "permissions": ["activeTab", "contextMenus", "nativeMessaging"],
+  "permissions": ["activeTab", "contextMenus", "cookies", "downloads", "nativeMessaging"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "action": { "default_title": "Download with Shelter" },
   "background": { "scripts": ["shelter-browser.js"] },
   "browser_specific_settings": {

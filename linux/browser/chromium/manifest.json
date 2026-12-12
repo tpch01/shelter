@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "description": "Send a selected link or the current page to Shelter.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmVo8isWQS+rx8itHnIgXFYLZB6A9JKarVU2rgFzH3CmeOZm9Udr1ukaW53CeRxZ9hdN9mlRBtRqzbjMKMkVWMpHgFOq5WY8XIq/+ZeyRXZ1PA4ltTGmioikrU0sZvabQTz3sSbL+quYhvVdDS73afMXovYHeSX0w+pXJTwCLcrqqt711mI7WFYP/BDTuZV8GzbP+MsDtRWSQeuK9Nk+bEJYXtNcGV4cb7TwGrqtoKdNzrS3CUUE1fotlVh6y2ECbyC3oPO0h5WIkFJo8Yk9f2lYUyvJqFqaY24AGrWrFhRH2jhBTOn/66nDRvOvDEclQotdVGsuH3eLAMYmeyQmoVwIDAQAB",
-  "permissions": ["activeTab", "contextMenus", "nativeMessaging"],
+  "permissions": ["activeTab", "contextMenus", "cookies", "downloads", "nativeMessaging"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "action": { "default_title": "Download with Shelter" },
   "background": { "service_worker": "shelter-browser.js" }
 }

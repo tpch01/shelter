@@ -2,9 +2,10 @@ use crate::{direct::Controls, engine::Process, safe_filename};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -13,11 +14,14 @@ use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const OUTPUT_RECORD: &str = "completed.jsonl";
+pub const COLLECTION_COMPLETE: &str = "collection.complete";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Selection {
     pub title: String,
     pub format: Format,
+    #[serde(default)]
+    pub collection: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -30,14 +34,57 @@ pub enum Format {
 
 pub struct Preview {
     pub title: String,
+    pub collection: bool,
+    pub entry_count: usize,
     pub formats: Vec<(Format, String)>,
+}
+
+pub fn is_known_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    [
+        "youtube.com",
+        "youtu.be",
+        "instagram.com",
+        "tiktok.com",
+        "twitter.com",
+        "x.com",
+        "facebook.com",
+        "fb.watch",
+        "pinterest.com",
+        "pin.it",
+        "vimeo.com",
+        "dailymotion.com",
+        "reddit.com",
+        "threads.net",
+        "soundcloud.com",
+        "twitch.tv",
+    ]
+    .iter()
+    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+pub fn is_collection_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match host {
+        "youtube.com" | "www.youtube.com" | "music.youtube.com" => {
+            url.path() == "/playlist" || url.query_pairs().any(|(key, _)| key == "list")
+        }
+        "soundcloud.com" | "www.soundcloud.com" => url
+            .path_segments()
+            .is_some_and(|mut segments| segments.any(|part| part == "sets")),
+        "vimeo.com" | "www.vimeo.com" => url.path().contains("/showcase/"),
+        _ => false,
+    }
 }
 
 fn command(proxy: Option<&Url>) -> Command {
     let mut command = Command::new("yt-dlp");
     command.args([
         "--ignore-config",
-        "--no-playlist",
         "--no-cache-dir",
         "--socket-timeout",
         "15",
@@ -133,7 +180,7 @@ pub fn preview(
     proxy: Option<&Url>,
 ) -> Result<Preview> {
     let mut command = command(proxy);
-    command.arg("--dump-single-json");
+    command.args(["--dump-single-json", "--flat-playlist"]);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut metadata = None;
     run(
@@ -205,8 +252,15 @@ fn parse_preview(metadata: &Value) -> Result<Preview> {
             ));
         }
     }
+    let entry_count = metadata["entries"].as_array().map_or(1, |entries| {
+        entries.iter().filter(|entry| !entry.is_null()).count()
+    });
+    let collection =
+        matches!(metadata["_type"].as_str(), Some("playlist" | "multi_video")) || entry_count > 1;
     Ok(Preview {
         title: title.into(),
+        collection,
+        entry_count,
         formats,
     })
 }
@@ -216,7 +270,7 @@ pub fn download(
     selection: &Selection,
     directory: &Path,
     controls: &Controls<'_>,
-) -> Result<String> {
+) -> Result<Vec<String>> {
     match DirBuilder::new().mode(0o700).create(directory) {
         Ok(()) => {}
         Err(error)
@@ -226,10 +280,19 @@ pub fn download(
     }
     let record = directory.join(OUTPUT_RECORD);
     let source = Url::parse(source)?;
+    let complete = directory.join(COLLECTION_COMPLETE);
     let mut progress = MediaProgress::default();
     loop {
-        if let Some(name) = recorded_output(&record)? {
-            return Ok(name);
+        if selection.collection && complete.is_file() {
+            let outputs = recorded_outputs(&record)?;
+            if !outputs.is_empty() {
+                return Ok(outputs);
+            }
+            fs::remove_file(&complete)?;
+        }
+        let outputs = recorded_outputs(&record)?;
+        if !selection.collection && !outputs.is_empty() {
+            return Ok(outputs);
         }
         let rate = || {
             controls
@@ -260,8 +323,22 @@ pub fn download(
             continue;
         }
         result?;
-        return recorded_output(&record)?
-            .ok_or_else(|| "yt-dlp did not report a completed file".into());
+        let outputs = recorded_outputs(&record)?;
+        if selection.collection && !outputs.is_empty() {
+            let marker = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&complete)?;
+            marker.sync_all()?;
+            File::open(directory)?.sync_all()?;
+            return Ok(outputs);
+        }
+        return if outputs.is_empty() {
+            Err("yt-dlp did not report a completed file".into())
+        } else {
+            Ok(outputs)
+        };
     }
 }
 
@@ -327,6 +404,9 @@ fn download_command(
         "-o",
         "%(title)s [%(id)s].%(ext)s",
     ]);
+    if !selection.collection {
+        command.arg("--no-playlist");
+    }
     match &selection.format {
         Format::Best => {
             command.args(["-f", "bv*+ba/b"]);
@@ -350,17 +430,18 @@ fn download_command(
     Ok(command)
 }
 
-fn recorded_output(record: &Path) -> Result<Option<String>> {
+fn recorded_outputs(record: &Path) -> Result<Vec<String>> {
     let content = match fs::read_to_string(record) {
         Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
     let directory = record
         .parent()
         .expect("media staging directory")
         .canonicalize()?;
-    for line in content.lines().rev() {
+    let mut outputs = Vec::new();
+    for line in content.lines() {
         if let Ok(path) = serde_json::from_str::<String>(line) {
             let path = directory.join(path);
             if let Some(name) = path
@@ -375,12 +456,14 @@ fn recorded_output(record: &Path) -> Result<Option<String>> {
                     == Some(&directory)
                     && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
                 {
-                    return Ok(Some(name.into()));
+                    if !outputs.iter().any(|output| output == name) {
+                        outputs.push(name.into());
+                    }
                 }
             }
         }
     }
-    Ok(None)
+    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -408,7 +491,11 @@ mod tests {
             let worker = scope.spawn(|| {
                 let preview = preview(&source, &cancelled, None).unwrap();
                 assert!(!preview.title.is_empty());
-                let selection = Selection { title: preview.title, format: Format::Mp3 };
+                let selection = Selection {
+                    title: preview.title,
+                    format: Format::Mp3,
+                    collection: false,
+                };
                 let mut job = crate::direct::Job::new(&source, root.clone(), false, false).with_media(selection);
                 let store = root.join("records");
                 job.save(&store).unwrap();

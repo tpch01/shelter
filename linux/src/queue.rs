@@ -378,7 +378,22 @@ impl Queue {
                     self.error("Could not finish saving download history", &error);
                 }
             } else {
-                self.insert(job, None);
+                let headers_path = store.join(format!("{}.headers", job.id()));
+                let headers = if job.needs_headers {
+                    match crate::request_headers::load(&headers_path) {
+                        Ok(headers) if headers.as_ref().is_some_and(|value| !value.is_empty()) => {
+                            headers
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            self.error("Could not restore private request headers", &error);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.insert(job, headers);
             }
         }
         self.pump();
@@ -400,13 +415,25 @@ impl Queue {
         headers: Option<HeaderMap>,
         start_paused: bool,
     ) -> io::Result<String> {
+        let headers = headers.filter(|headers| !headers.is_empty());
+        if headers.is_some() {
+            job.needs_headers = true;
+        }
         job.set_temporary_folder(&self.desktop.borrow().temporary)?;
         job.queue_state = if start_paused || (job.needs_headers && headers.is_none()) {
             direct::QueueState::Paused
         } else {
             direct::QueueState::Waiting
         };
-        job.save(&direct::store_path())?;
+        let store = direct::store_path();
+        job.save(&store)?;
+        if let Some(headers) = &headers {
+            let path = store.join(format!("{}.headers", job.id()));
+            if let Err(error) = crate::request_headers::save(&path, headers) {
+                let _ = job.remove(&store, false);
+                return Err(error);
+            }
+        }
         let id = job.id().to_owned();
         self.insert(job, headers);
         self.pump();
@@ -609,6 +636,13 @@ impl Queue {
             let finish = match result {
                 Ok(path) => Finished::Completed(path),
                 Err(error) if direct::paused_error(error.as_ref()) => Finished::Paused,
+                Err(error) if error.is::<direct::TorrentRedirect>() => {
+                    let source = error
+                        .downcast::<direct::TorrentRedirect>()
+                        .expect("checked torrent redirect")
+                        .0;
+                    Finished::TorrentRedirect(source)
+                }
                 Err(error) => Finished::Failed(direct::Failure::new(
                     error.as_ref(),
                     cancelled.load(Ordering::Relaxed),
@@ -627,6 +661,10 @@ impl Queue {
             loop {
                 match receiver.try_recv() {
                     Ok(Update::Name(name)) => entry.row.set_title(&name),
+                    Ok(Update::Retry(message)) if entry.status.get() == Status::Active => {
+                        entry.row.set_subtitle(&message);
+                    }
+                    Ok(Update::Retry(_)) => {}
                     Ok(Update::Progress(bytes, total)) if entry.status.get() == Status::Active => {
                         let base = initial_bytes.get_or_insert(bytes);
                         if bytes < *base {
@@ -695,6 +733,12 @@ impl Queue {
         }
         match finish {
             Finished::Paused => self.display(entry, Status::Paused, "Paused"),
+            Finished::TorrentRedirect(source) => {
+                if self.remove_transfer(entry, false) {
+                    crate::torrent_dialog::show(self, Some(&source));
+                    self.pump();
+                }
+            }
             Finished::Failed(error) => {
                 let status = if error.is_cancelled() {
                     Status::Cancelled
@@ -2043,6 +2087,13 @@ impl Queue {
         let mut job = entry.job.borrow().clone();
         job.failure = None;
         job.queue_state = direct::QueueState::Waiting;
+        if let Some(headers) = headers.as_ref() {
+            let path = direct::store_path().join(format!("{}.headers", job.id()));
+            if let Err(error) = crate::request_headers::save(&path, headers) {
+                self.error("Could not save private request headers", &error);
+                return;
+            }
+        }
         if self.save_job(entry, job) {
             if let Some(headers) = headers {
                 *entry.headers.borrow_mut() = Some(headers);
@@ -2986,6 +3037,7 @@ enum RemoveAction {
 pub enum Finished {
     Completed(PathBuf),
     Paused,
+    TorrentRedirect(String),
     Failed(direct::Failure),
 }
 

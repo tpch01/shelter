@@ -158,7 +158,14 @@ pub fn show(queue: &Rc<Queue>, initial: &str) {
                                 formats.set_model(Some(&gtk::StringList::new(&labels)));
                                 formats.set_selected(default_format);
                                 formats.set_visible(true);
-                                status.set_text(&preview.title);
+                                if preview.collection {
+                                    status.set_text(&format!(
+                                        "{} · {} items",
+                                        preview.title, preview.entry_count
+                                    ));
+                                } else {
+                                    status.set_text(&preview.title);
+                                }
                                 *selection.borrow_mut() = Some((source.clone(), preview));
                                 download.set_sensitive(true);
                             }
@@ -192,6 +199,7 @@ pub fn show(queue: &Rc<Queue>, initial: &str) {
             let media = media::Selection {
                 title: preview.title.clone(),
                 format: format.clone(),
+                collection: preview.collection,
             };
             let start_paused = paused.is_active();
             choose_download_folder(
