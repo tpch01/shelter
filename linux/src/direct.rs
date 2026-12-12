@@ -1009,7 +1009,7 @@ fn download_attempt(
         let (resolved, mediafire_name) = if is_mediafire {
             crate::mediafire::resolve_file(&source, controls.cancelled, controls.proxy)?
         } else {
-            (source, None)
+            (source.clone(), None)
         };
         let response =
             request_with_retry(&resolved, headers, controls.cancelled, controls.proxy, None)?;
@@ -1029,6 +1029,9 @@ fn download_attempt(
                     .and_then(|value| value.to_str().ok()),
             )
         });
+        if response_is_html(&response) && !allows_html_download(&source, Some(&name)) {
+            return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
+        }
         let _ = controls.updates.send(Update::Name(name.clone()));
         check_destination(job, &name, keep_both)?;
         let file = match existing {
@@ -1090,8 +1093,7 @@ fn download_attempt(
     job.checkpoint(store, &file, bytes)?;
     result?;
     let source = Url::parse(&job.source)?;
-    let allows_html = source.path().to_ascii_lowercase().ends_with(".html")
-        || source.path().to_ascii_lowercase().ends_with(".htm");
+    let allows_html = allows_html_download(&source, Some(&transfer.name));
     if !allows_html {
         let mut sample = [0; 1024];
         let mut input = File::open(job.partial())?;
@@ -1396,6 +1398,38 @@ fn range_response(
         && strong_etag(&response).as_deref() == Some(etag)
         && response.content_length() == Some(end - start + 1);
     Ok(valid.then_some(response))
+}
+
+fn allows_html_download(source: &Url, suggested_filename: Option<&str>) -> bool {
+    let extension_is_html = |value: &str| {
+        matches!(
+            Path::new(value)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("html" | "htm")
+        )
+    };
+    source
+        .path_segments()
+        .and_then(Iterator::last)
+        .is_some_and(extension_is_html)
+        || suggested_filename.is_some_and(extension_is_html)
+}
+
+fn response_is_html(response: &reqwest::blocking::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "text/html" | "application/xhtml+xml"
+            )
+        })
 }
 
 fn check_destination(job: &Job, name: &str, keep_both: bool) -> Result<()> {
