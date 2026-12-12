@@ -193,7 +193,11 @@ impl Queue {
                     },
                 };
                 let title = crate::download_name(&source, None);
-                job = job.with_media(media::Selection { title, format });
+                job = job.with_media(media::Selection {
+                    title,
+                    format,
+                    collection: media::is_collection_url(&source),
+                });
             }
             Kind::Torrent
                 if http || source.to_file_path().is_ok() || torrent::is_magnet(&source) =>

@@ -65,6 +65,8 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_collection_output: Option<MediaCollectionOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     torrent: Option<torrent::Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     torrent_output: Option<TorrentOutput>,
@@ -209,6 +211,21 @@ struct TorrentOutput {
     directory: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct MediaCollectionOutput {
+    original_name: String,
+    name: String,
+    bytes: u64,
+    device: u64,
+    inode: u64,
+}
+
+impl MediaCollectionOutput {
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        meta.is_dir() && meta.dev() == self.device && meta.ino() == self.inode
+    }
+}
+
 impl TorrentOutput {
     fn matches(&self, meta: &fs::Metadata) -> bool {
         (if self.directory {
@@ -227,6 +244,8 @@ pub struct OwnedFile {
     inode: u64,
     length: u64,
     modified: (i64, i64),
+    #[serde(default)]
+    directory: bool,
 }
 
 impl OwnedFile {
@@ -256,6 +275,32 @@ impl OwnedFile {
             inode: meta.ino(),
             length: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
+            directory: false,
+        }))
+    }
+
+    fn capture_directory(
+        path: PathBuf,
+        output: &MediaCollectionOutput,
+    ) -> io::Result<Option<Self>> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !output.matches(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The downloaded collection was changed or replaced; it was kept",
+            ));
+        }
+        Ok(Some(Self {
+            path,
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            directory: true,
         }))
     }
 
@@ -277,8 +322,11 @@ impl OwnedFile {
         }
         match self.path.symlink_metadata() {
             Ok(meta)
-                if meta.is_file()
-                    && meta.dev() == self.device
+                if (if self.directory {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                }) && meta.dev() == self.device
                     && meta.ino() == self.inode
                     && meta.len() == self.length
                     && (meta.mtime(), meta.mtime_nsec()) == self.modified =>
@@ -328,6 +376,7 @@ impl Job {
             started_at: None,
             media: None,
             media_output: None,
+            media_collection_output: None,
             torrent: None,
             torrent_output: None,
         }
@@ -448,6 +497,9 @@ impl Job {
     }
 
     fn partial(&self) -> PathBuf {
+        if self.media_collection_output.is_some() {
+            return self.media_directory();
+        }
         if let Some(name) = &self.media_output {
             return self.media_directory().join(name);
         }
@@ -516,7 +568,16 @@ impl Job {
                 inode: meta.ino(),
                 length: meta.len(),
                 modified: (meta.mtime(), meta.mtime_nsec()),
+                directory: false,
             });
+        }
+        if let Some(output) = &self.media_collection_output {
+            if path != self.directory.join(&output.name) {
+                return None;
+            }
+            return OwnedFile::capture_directory(path.to_owned(), output)
+                .ok()
+                .flatten();
         }
         let publication = self.publication.as_ref()?;
         if path != self.directory.join(&publication.name) {
@@ -553,6 +614,22 @@ impl Job {
     }
 
     fn trash_payload(&self) -> io::Result<()> {
+        if let Some(output) = &self.media_collection_output {
+            let partial = OwnedFile::capture_directory(self.media_directory(), output)?;
+            let final_file =
+                match OwnedFile::capture_directory(self.directory.join(&output.name), output) {
+                    Err(error)
+                        if partial.is_some() && error.kind() == io::ErrorKind::InvalidData =>
+                    {
+                        None
+                    }
+                    other => other?,
+                };
+            for file in [partial, final_file].into_iter().flatten() {
+                file.trash()?;
+            }
+            return Ok(());
+        }
         let Some(transfer) = &self.transfer else {
             return Ok(());
         };
@@ -610,6 +687,18 @@ impl Job {
             || job.media_output.as_ref().is_some_and(|name| {
                 !safe_filename(name) || job.media.is_none() || job.publication.is_none()
             })
+            || job.media_collection_output.as_ref().is_some_and(|output| {
+                !safe_filename(&output.original_name)
+                    || !safe_filename(&output.name)
+                    || job
+                        .media
+                        .as_ref()
+                        .is_none_or(|selection| !selection.collection)
+                    || job.publication.is_none()
+                    || job.transfer.as_ref().is_none_or(|transfer| {
+                        transfer.device != output.device || transfer.inode != output.inode
+                    })
+            })
             || !Url::parse(&job.source).is_ok_and(|url| valid_source(&url, job.torrent.as_ref()))
             || job.torrent_output.as_ref().is_some_and(|output| {
                 job.torrent.is_none()
@@ -621,7 +710,8 @@ impl Job {
                 .as_ref()
                 .is_some_and(|transfer| !safe_filename(&transfer.name))
             || job.publication.as_ref().is_some_and(|publication| {
-                !safe_filename(&publication.name) || job.transfer.is_none()
+                !safe_filename(&publication.name)
+                    || (job.transfer.is_none() && job.media_collection_output.is_none())
             })
         {
             return Err(io::Error::new(
@@ -887,8 +977,62 @@ fn download_media(
 ) -> Result<PathBuf> {
     controls.check_stream()?;
     let directory = job.media_directory();
+    if let Some(output) = job.media_collection_output.clone() {
+        return publish_media_collection(job, store, keep_both, &output);
+    }
     if job.publication.is_none() {
-        let name = media::download(&job.source, selection, &directory, controls)?;
+        let names = media::download(&job.source, selection, &directory, controls)?;
+        if selection.collection {
+            if names.is_empty() {
+                return Err("The media collection contains no completed files".into());
+            }
+            let mut bytes = 0_u64;
+            for name in names {
+                let path = directory.join(&name);
+                let meta = path.symlink_metadata()?;
+                if !meta.is_file() {
+                    return Err("The media engine produced an invalid collection file".into());
+                }
+                bytes = bytes.saturating_add(meta.len());
+                File::open(path)?.sync_all()?;
+            }
+            fs::remove_file(directory.join(media::OUTPUT_RECORD))?;
+            fs::remove_file(directory.join(media::COLLECTION_COMPLETE))?;
+            File::open(&directory)?.sync_all()?;
+            let meta = directory.symlink_metadata()?;
+            let name = if safe_filename(&selection.title) {
+                selection.title.clone()
+            } else {
+                "Media collection".into()
+            };
+            let output = MediaCollectionOutput {
+                original_name: name.clone(),
+                name: name.clone(),
+                bytes,
+                device: meta.dev(),
+                inode: meta.ino(),
+            };
+            job.transfer = Some(Transfer {
+                url: job.source.clone(),
+                name: name.clone(),
+                total: Some(bytes),
+                validator: None,
+                committed: bytes,
+                device: meta.dev(),
+                inode: meta.ino(),
+            });
+            job.publication = Some(Publication {
+                name: name.clone(),
+                length: bytes,
+            });
+            job.media_collection_output = Some(output.clone());
+            job.save(store)?;
+            return publish_media_collection(job, store, keep_both, &output);
+        }
+        let name = names
+            .into_iter()
+            .last()
+            .ok_or("yt-dlp did not report a completed file")?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -922,6 +1066,59 @@ fn download_media(
     let _ = fs::remove_file(directory.join(media::OUTPUT_RECORD));
     let _ = fs::remove_dir(directory);
     Ok(path)
+}
+
+fn publish_media_collection(
+    job: &mut Job,
+    store: &Path,
+    keep_both: bool,
+    output: &MediaCollectionOutput,
+) -> Result<PathBuf> {
+    let staging = job.media_directory();
+    let original_destination = job.directory.join(&output.name);
+    if original_destination
+        .symlink_metadata()
+        .is_ok_and(|meta| output.matches(&meta))
+    {
+        return Ok(original_destination);
+    }
+    if !staging
+        .symlink_metadata()
+        .is_ok_and(|meta| output.matches(&meta))
+    {
+        return Err("The downloaded media collection changed before it could be saved".into());
+    }
+    for number in 0.. {
+        let name = if number == 0 {
+            output.original_name.clone()
+        } else {
+            numbered_name(&output.original_name, number)
+        };
+        let destination = job.directory.join(&name);
+        job.media_collection_output
+            .as_mut()
+            .unwrap()
+            .name
+            .clone_from(&name);
+        job.publication.as_mut().unwrap().name = name;
+        job.save(store)?;
+        match move_exclusive(&staging, &destination) {
+            Ok(()) => {
+                File::open(&job.directory)?.sync_all()?;
+                if let Some(parent) = staging.parent() {
+                    File::open(parent)?.sync_all()?;
+                }
+                return Ok(destination);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !keep_both {
+                    return Err(Conflict(output.original_name.clone()).into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
 }
 
 fn run_attempts(
@@ -1674,6 +1871,7 @@ mod removal_tests {
             inode: meta.ino(),
             length: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
+            directory: false,
         };
         fs::rename(&path, directory.join("original.txt")).unwrap();
         fs::write(&path, b"replaced").unwrap();
