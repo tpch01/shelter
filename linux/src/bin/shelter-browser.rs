@@ -13,6 +13,8 @@ struct Link {
     request_id: String,
     #[serde(default)]
     media_format: Option<String>,
+    #[serde(default)]
+    headers: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -70,6 +72,7 @@ fn forward() -> Result<Reply, String> {
             source: source.into(),
             request_id: Some(message.request_id),
             media_format: message.media_format,
+            headers: message.headers,
             ..Default::default()
         },
     };
