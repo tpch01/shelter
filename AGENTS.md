@@ -2,9 +2,9 @@
 
 ## Local builds
 
-- Build from `linux/` with `cargo build --locked`.
-- Run `cargo test --locked` from `linux/` for automated tests.
-- See `linux/README.md` for desktop dependencies and `linux/torrent-runtime/README.md` for the optional torrent engine.
+- Build from the repository root with `cargo build --locked`.
+- Run `cargo test --locked` from the repository root for automated tests.
+- See `USAGE.md` for desktop dependencies and `torrent-runtime/README.md` for the optional torrent engine.
 
 ## Implementation style
 

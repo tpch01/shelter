@@ -10,6 +10,6 @@ Shelter invokes separate executables for optional media and torrent downloads. T
 
 - yt-dlp's source uses the [Unlicense](https://github.com/yt-dlp/yt-dlp/blob/master/LICENSE). Bundled distributions can include dependencies covered by other licenses.
 - FFmpeg has an [LGPL-2.1-or-later base license](https://www.ffmpeg.org/legal.html). Builds with GPL components use GPL terms. The exact license depends on the build configuration.
-- The patched aria2-next runtime is licensed under GPL-2.0-or-later. Its source revision, patches, and build instructions are in the [torrent runtime documentation](linux/torrent-runtime/README.md). The engine includes third-party libraries with their own notices.
+- The patched aria2-next runtime is licensed under GPL-2.0-or-later. Its source revision, patches, and build instructions are in the [torrent runtime documentation](torrent-runtime/README.md). The engine includes third-party libraries with their own notices.
 
 Package distributions should include the notices and license texts applicable to their exact build and provide corresponding source and build instructions where required.

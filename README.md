@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="linux/data/shelter-lighthouse-gnome-color.png" alt="Shelter logo" width="128" />
+  <img src="data/shelter-lighthouse-gnome-color.png" alt="Shelter logo" width="128" />
 
   <h1>Shelter</h1>
 </div>
@@ -14,7 +14,7 @@ RPM, DEB and AppImage packages are planned; there are no Shelter releases availa
 
 ## Development
 
-See the [Linux development instructions](linux/README.md) for building and running Shelter, and the [torrent runtime instructions](linux/torrent-runtime/README.md) for building the patched engine.
+See the [Linux development instructions](USAGE.md) for building and running Shelter, and the [torrent runtime instructions](torrent-runtime/README.md) for building the patched engine.
 
 Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
