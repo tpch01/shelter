@@ -143,6 +143,7 @@ fn next_waiting(statuses: &[Status], limit: u32) -> Option<usize> {
 }
 
 struct Worker {
+    torrent_port: u16,
     cancelled: Arc<AtomicBool>,
     paused: Arc<(Mutex<bool>, Condvar)>,
     reannounce: Arc<AtomicBool>,
@@ -260,6 +261,7 @@ pub struct Queue {
     torrent_watch: RefCell<Option<gtk::gio::FileMonitor>>,
     closing: Cell<bool>,
     traffic: Arc<traffic::Meter>,
+    torrent_uploads: Arc<traffic::Meter>,
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
     tag_book: RefCell<tags::Book>,
@@ -284,6 +286,9 @@ impl Queue {
             eprintln!("Could not load Shelter queue preferences: {error}");
             Settings::default()
         });
+        let torrent_upload_rate = network
+            .as_ref()
+            .map_or(0, |settings| u64::from(settings.torrent_upload_kib) * 1024);
         Rc::new(Self {
             list: library.list.downgrade(),
             stack: library.stack.downgrade(),
@@ -309,6 +314,7 @@ impl Queue {
             traffic: Arc::new(traffic::Meter::new(
                 settings.traffic_mode.rate(settings.custom_traffic_kib),
             )),
+            torrent_uploads: Arc::new(traffic::Meter::new(torrent_upload_rate)),
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
@@ -508,22 +514,9 @@ impl Queue {
         }
         loop {
             let entries = self.entries.borrow();
-            let torrent_running = entries
-                .iter()
-                .any(|entry| entry.status.get().holds_slot() && entry.job.borrow().is_torrent());
             let states = entries
                 .iter()
-                .map(|entry| {
-                    let status = entry.status.get();
-                    if torrent_running
-                        && status == Status::Waiting
-                        && entry.job.borrow().is_torrent()
-                    {
-                        Status::Paused
-                    } else {
-                        status
-                    }
-                })
+                .map(|entry| entry.status.get())
                 .collect::<Vec<_>>();
             let Some(index) = next_waiting(&states, self.settings.get().limit) else {
                 return;
@@ -536,7 +529,7 @@ impl Queue {
     }
 
     fn start(self: &Rc<Self>, entry: &Rc<Entry>) {
-        let (proxy, torrent_policy) = match self.network().and_then(|settings| {
+        let (proxy, mut torrent_policy) = match self.network().and_then(|settings| {
             let proxy = settings.proxy_url()?;
             let policy = torrent::Policy::from_settings(&settings, proxy.clone());
             Ok((proxy, policy))
@@ -552,6 +545,18 @@ impl Queue {
             }
         };
         let mut job = entry.job.borrow().clone();
+        if job.is_torrent() {
+            torrent_policy.upload_budget = Some(self.torrent_uploads.clone());
+            if self.entries.borrow().iter().any(|entry| {
+                entry
+                    .worker
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|worker| worker.torrent_port == torrent_policy.port)
+            }) {
+                torrent_policy.port = 0;
+            }
+        }
         job.queue_state = direct::QueueState::Interrupted;
         job.started_at
             .get_or_insert_with(|| glib::real_time().max(0) as u64);
@@ -571,6 +576,11 @@ impl Queue {
         let paused = Arc::new((Mutex::new(false), Condvar::new()));
         let reannounce = Arc::new(AtomicBool::new(false));
         *entry.worker.borrow_mut() = Some(Worker {
+            torrent_port: if job.is_torrent() {
+                torrent_policy.port
+            } else {
+                0
+            },
             cancelled: cancelled.clone(),
             paused: paused.clone(),
             reannounce: reannounce.clone(),
@@ -2699,6 +2709,8 @@ impl Queue {
             })
             .cloned()
             .collect();
+        self.torrent_uploads
+            .set_rate(u64::from(settings.torrent_upload_kib) * 1024);
         *self.network.borrow_mut() = Ok(settings);
         let paused = !active.is_empty();
         for entry in active {

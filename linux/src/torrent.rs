@@ -12,7 +12,10 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -79,6 +82,7 @@ pub struct Policy {
     pub uploads: bool,
     pub port: u16,
     pub upload_rate: u64,
+    pub upload_budget: Option<Arc<crate::traffic::Meter>>,
     pub proxy: Option<Url>,
     pub interface: Option<String>,
     pub blocklist: PathBuf,
@@ -90,11 +94,17 @@ impl Policy {
             uploads: settings.torrent_uploads,
             port: settings.torrent_port,
             upload_rate: u64::from(settings.torrent_upload_kib) * 1024,
+            upload_budget: None,
             proxy,
             interface: (!settings.torrent_interface.is_empty())
                 .then(|| settings.torrent_interface.clone()),
             blocklist: settings.blocklist.clone(),
         }
+    }
+    fn upload_limit(&self) -> u64 {
+        self.upload_budget
+            .as_ref()
+            .map_or(self.upload_rate, |budget| budget.external_rate())
     }
 }
 
@@ -125,16 +135,18 @@ impl Daemon {
         check: &impl Fn() -> Result<()>,
     ) -> Result<Self> {
         private_directory(state)?;
+        static STARTUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _startup = STARTUP.lock().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        drop(listener);
-        let peer_port = if preview || policy.port == 0 {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-                .local_addr()?
-                .port()
+        let peer_listener = if preview || policy.port == 0 || policy.port == port {
+            Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)
         } else {
-            policy.port
+            None
         };
+        let peer_port = peer_listener.as_ref().map_or(Ok(policy.port), |listener| {
+            listener.local_addr().map(|address| address.port())
+        })?;
         let secret = gtk::glib::uuid_string_random();
         let config = state.join("runtime.conf");
         let mut config = fs::OpenOptions::new()
@@ -183,7 +195,10 @@ impl Daemon {
                 "--bt-enable-uploads={}",
                 policy.uploads && !preview
             ))
-            .arg(format!("--max-overall-upload-limit={}", policy.upload_rate))
+            .arg(format!(
+                "--max-overall-upload-limit={}",
+                policy.upload_limit()
+            ))
             .arg(format!("--max-overall-download-limit={download_rate}"));
         if let Some(interface) = &policy.interface {
             command.arg(format!("--bt-interface={interface}"));
@@ -213,6 +228,8 @@ impl Daemon {
         if !preview && session.is_file() {
             command.arg("--input-file=session");
         }
+        drop(peer_listener);
+        drop(listener);
         let mut daemon = Self {
             process: Process::start(&mut command, "aria2-next")?,
             client: reqwest::blocking::Client::builder()
@@ -501,6 +518,11 @@ pub fn download(
     private_directory(root)?;
     let payload = root.join("payload");
     private_directory(&payload)?;
+    let _upload = policy
+        .upload_budget
+        .as_ref()
+        .map(|budget| budget.register(true));
+    let mut upload_limit = policy.upload_limit();
     let mut rate = controls
         .traffic
         .map_or(0, crate::traffic::Meter::external_rate);
@@ -550,12 +572,17 @@ pub fn download(
         let new_rate = controls
             .traffic
             .map_or(0, crate::traffic::Meter::external_rate);
-        if rate != new_rate {
+        let new_upload_limit = policy.upload_limit();
+        if rate != new_rate || upload_limit != new_upload_limit {
             daemon.call(
                 "aria2.changeGlobalOption",
-                vec![json!({"max-overall-download-limit": new_rate.to_string()})],
+                vec![json!({
+                    "max-overall-download-limit": new_rate.to_string(),
+                    "max-overall-upload-limit": new_upload_limit.to_string(),
+                })],
             )?;
             rate = new_rate;
+            upload_limit = new_upload_limit;
         }
         let status = daemon.status(gid)?;
         if status["bittorrent"]["info"]["name"].is_string() {
