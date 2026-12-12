@@ -10,6 +10,7 @@ mod network;
 mod network_dialog;
 mod preferences;
 mod queue;
+mod request_headers;
 mod tags;
 mod torrent;
 mod torrent_dialog;

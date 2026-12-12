@@ -608,6 +608,7 @@ impl Job {
                 trash_staging(&record.torrent_directory())?;
             }
         }
+        crate::request_headers::remove(&store.join(format!("{}.headers", self.id)))?;
         fs::remove_file(self.record(store))?;
         fs::remove_file(self.record(store).with_extension("lock"))?;
         File::open(store)?.sync_all()
