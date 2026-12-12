@@ -19,6 +19,7 @@ use url::Url;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Selection {
@@ -386,7 +387,7 @@ fn preview_in(
 ) -> Result<Preview> {
     let payload = root.join("payload");
     private_directory(&payload)?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + METADATA_TIMEOUT;
     let check = || {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Torrent preview cancelled".into());
@@ -518,7 +519,7 @@ pub fn download(
         let mut options = json!({
             "dir": payload,
             "gid": gid,
-            "pause": "true",
+            "pause": (!is_magnet(source) || selection.metadata.is_some()).to_string(),
             "pause-metadata": "true",
             "force-sequential": selection.sequential.to_string(),
             "bt-tracker": selection.added_trackers.join(","),
@@ -537,6 +538,8 @@ pub fn download(
     }
     let mut previous_bytes = None;
     let mut reported_files = false;
+    let mut metadata_deadline = (is_magnet(source) && selection.metadata.is_none())
+        .then(|| Instant::now() + METADATA_TIMEOUT);
     loop {
         if let Err(error) = controls.check_stream() {
             let _ = daemon.call("aria2.forcePause", vec![json!(gid)]);
@@ -555,6 +558,11 @@ pub fn download(
             rate = new_rate;
         }
         let status = daemon.status(gid)?;
+        if status["bittorrent"]["info"]["name"].is_string() {
+            metadata_deadline = None;
+        } else if metadata_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("Torrent metadata lookup timed out".into());
+        }
         if !reported_files {
             if let Some(name) = status["bittorrent"]["info"]["name"].as_str() {
                 let entries = files(&status, &payload)?;
@@ -597,6 +605,9 @@ pub fn download(
                     files: selected,
                     bytes,
                 });
+            }
+            Some("paused") if !status["bittorrent"]["info"]["name"].is_string() => {
+                daemon.call("aria2.unpause", vec![json!(gid)])?;
             }
             Some("paused") => {
                 let mut options = json!({
@@ -646,6 +657,142 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{mpsc, Condvar, Mutex};
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn previews_and_downloads_a_magnet_from_a_local_peer() {
+        let root = std::env::temp_dir().join(format!(
+            "shelter-magnet-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        private_directory(&root).unwrap();
+        let result = local_magnet(&root);
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    fn local_magnet(root: &Path) -> Result<()> {
+        let payload = root.join("seed");
+        let original = payload.join("magnet-fixture");
+        fs::create_dir_all(&original)?;
+        let body = b"Shelter magnet fixture";
+        let first = [0; 16384];
+        fs::write(original.join("a.bin"), first)?;
+        fs::write(original.join("b.bin"), body)?;
+        let mut info = format!(
+            "d5:filesld6:lengthi16384e4:pathl5:a.bineed6:lengthi{}e4:pathl5:b.bineee4:name14:magnet-fixture12:piece lengthi16384e6:pieces40:",
+            body.len()
+        ).into_bytes();
+        for piece in [first.as_slice(), body.as_slice()] {
+            let mut checksum = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha1).unwrap();
+            checksum.update(piece);
+            info.extend(checksum.digest());
+        }
+        info.push(b'e');
+        let hash =
+            gtk::glib::compute_checksum_for_data(gtk::glib::ChecksumType::Sha1, &info).unwrap();
+        let mut metainfo = b"d4:info".to_vec();
+        metainfo.extend(info);
+        metainfo.push(b'e');
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        #[cfg(target_os = "macos")]
+        let interface = "lo0";
+        #[cfg(target_os = "linux")]
+        let interface = "lo";
+        let policy = Policy {
+            interface: Some(interface.into()),
+            ..Policy::default()
+        };
+        let seeder = Daemon::start(
+            &root.join("seeder"),
+            &Policy {
+                port,
+                uploads: true,
+                ..policy.clone()
+            },
+            false,
+            false,
+            0,
+            &|| Ok(()),
+        )?;
+        let torrent_file = root.join("fixture.torrent");
+        fs::write(&torrent_file, &metainfo)?;
+        let source = Url::from_file_path(torrent_file).unwrap();
+        let gid = seeder.add(
+            &source,
+            Some(&STANDARD.encode(metainfo)),
+            json!({
+                "dir": payload, "check-integrity": "true", "seed-time": "2",
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seeder.status(&gid)?["seeder"].as_str() != Some("true") {
+            if Instant::now() > deadline {
+                return Err("Local seeder did not become available".into());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let source = Url::parse(&format!("magnet:?xt=urn:btih:{hash}&x.pe=127.0.0.1:{port}"))?;
+        let cancelled = AtomicBool::new(false);
+        let preview = preview(&source, &policy, &cancelled)?;
+        assert_eq!(preview.title, "magnet-fixture");
+        assert_eq!(preview.files.len(), 2);
+        let selected = preview
+            .files
+            .into_iter()
+            .find(|file| file.path.ends_with("b.bin"))
+            .unwrap()
+            .index;
+        let mut job = crate::direct::Job::new(&source, root.to_owned(), false, false).with_torrent(
+            Selection {
+                title: preview.title,
+                metadata: preview.metadata,
+                files: vec![selected],
+                sequential: false,
+                seed_ratio: None,
+                added_trackers: vec![],
+                excluded_trackers: vec![],
+                tracker_urls: preview.trackers,
+            },
+        );
+        let (updates, _receiver) = mpsc::channel();
+        let paused = (Mutex::new(false), Condvar::new());
+        let store = root.join("records");
+        job.save(&store)?;
+        let reannounce = AtomicBool::new(false);
+        let controls = Controls {
+            cancelled: &cancelled,
+            paused: &paused,
+            updates: &updates,
+            yield_when_paused: true,
+            traffic: None,
+            torrent: Some((&policy, &reannounce)),
+            proxy: None,
+        };
+        let armed = AtomicBool::new(true);
+        let path = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while armed.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                if armed.load(Ordering::Relaxed) {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+            let found =
+                crate::direct::download(&mut job, &store, &Default::default(), false, &controls)
+                    .map_err(|error| error.to_string());
+            armed.store(false, Ordering::Relaxed);
+            found
+        })?;
+        assert_eq!(path.file_name().unwrap(), "b.bin");
+        assert_eq!(fs::read(path)?, body);
+        assert!(!root.join("a.bin").exists());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the patched aria2-next runtime on PATH"]
