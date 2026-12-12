@@ -634,6 +634,10 @@ impl Queue {
             loop {
                 match receiver.try_recv() {
                     Ok(Update::Name(name)) => entry.row.set_title(&name),
+                    Ok(Update::Retry(message)) if entry.status.get() == Status::Active => {
+                        entry.row.set_subtitle(&message);
+                    }
+                    Ok(Update::Retry(_)) => {}
                     Ok(Update::Progress(bytes, total)) if entry.status.get() == Status::Active => {
                         let base = initial_bytes.get_or_insert(bytes);
                         if bytes < *base {
