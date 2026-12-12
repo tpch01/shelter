@@ -1460,18 +1460,19 @@ fn response_is_html(response: &reqwest::blocking::Response) -> bool {
 }
 
 fn is_torrent_response(response: &Response, filename: &str) -> bool {
-    matches!(
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim),
-        Some("application/x-bittorrent" | "application/bittorrent")
-    ) || Path::new(filename)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| {
+            mime.trim().eq_ignore_ascii_case("application/x-bittorrent")
+                || mime.trim().eq_ignore_ascii_case("application/bittorrent")
+        })
+        || Path::new(filename)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
 }
 
 fn check_destination(job: &Job, name: &str, keep_both: bool) -> Result<()> {
