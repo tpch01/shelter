@@ -105,6 +105,7 @@ fn build_ui(app: &adw::Application) {
         move |window| queue.close_when_idle(window)
     ));
     queue.load_tags();
+    queue.attach_tag_filter(&library);
     queue.restore();
     queue.attach_automation();
     queue.attach_header(&library);

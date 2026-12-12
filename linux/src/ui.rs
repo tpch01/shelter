@@ -49,6 +49,9 @@ pub struct Library {
     pub clear_failed: gtk::Button,
     pub selection_bar: gtk::ActionBar,
     pub traffic: gtk::MenuButton,
+    pub tags: gtk::MenuButton,
+    search: gtk::SearchEntry,
+    navigation: gtk::ListBox,
     pub stack: gtk::Stack,
     pub list: gtk::ListBox,
     pub table_metadata: gtk::Box,
@@ -141,6 +144,8 @@ impl Library {
         clear_failed.set_visible(false);
         clear_failed.set_sensitive(false);
         header.pack_start(&clear_failed);
+        let tags = gtk::MenuButton::builder().has_frame(false).build();
+        header.pack_start(&tags);
 
         let rates = gtk::Label::builder()
             .label("↓ 0 KB/s     ↑ 0 KB/s")
@@ -350,41 +355,21 @@ impl Library {
         ));
         window.add_breakpoint(narrow);
 
-        let selected = Rc::new(Cell::new(Filter::All));
-        list.set_filter_func(glib::clone!(
-            #[weak]
-            search,
-            #[strong]
-            selected,
-            #[upgrade_or]
-            true,
-            move |row| {
-                let Some(item) = row.downcast_ref::<adw::ActionRow>() else {
-                    return false;
-                };
-                selected.get().accepts(&item.widget_name())
-                    && item
-                        .title()
-                        .to_lowercase()
-                        .contains(&search.text().trim().to_lowercase())
-            }
-        ));
         search.connect_search_changed(glib::clone!(
             #[weak]
             list,
             move |_| list.invalidate_filter()
         ));
-        navigation.connect_row_activated(glib::clone!(
+        navigation.connect_row_selected(glib::clone!(
             #[weak]
             list,
             #[weak]
             clear_failed,
             move |_, row| {
-                if let Some((filter, _, _)) = Filter::PAGES.get(row.index() as usize) {
-                    selected.set(*filter);
-                    clear_failed.set_visible(*filter == Filter::Failed);
-                    list.invalidate_filter();
-                }
+                let filter = row.and_then(|row| Filter::PAGES.get(row.index() as usize));
+                clear_failed
+                    .set_visible(filter.is_some_and(|(filter, _, _)| *filter == Filter::Failed));
+                list.invalidate_filter();
             }
         ));
         action(
@@ -424,11 +409,43 @@ impl Library {
             clear_failed,
             selection_bar,
             traffic,
+            tags,
+            search,
+            navigation,
             stack,
             list,
             table_metadata,
             add,
         }
+    }
+    pub fn attach_filter(&self, queue: &Rc<crate::queue::Queue>) {
+        let search = &self.search;
+        let navigation = &self.navigation;
+        self.list.set_filter_func(glib::clone!(
+            #[weak]
+            search,
+            #[weak]
+            navigation,
+            #[weak]
+            queue,
+            #[upgrade_or]
+            true,
+            move |row| {
+                let Some(row) = row.downcast_ref::<adw::ActionRow>() else {
+                    return false;
+                };
+                let filter = navigation
+                    .selected_row()
+                    .and_then(|row| Filter::PAGES.get(row.index() as usize))
+                    .map_or(Filter::All, |(filter, _, _)| *filter);
+                filter.accepts(&row.widget_name())
+                    && row
+                        .title()
+                        .to_lowercase()
+                        .contains(&search.text().trim().to_lowercase())
+                    && queue.matches_tag(row)
+            }
+        ));
     }
 }
 

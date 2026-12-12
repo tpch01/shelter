@@ -7,7 +7,7 @@ use gtk::{gio, glib};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -263,6 +263,9 @@ pub struct Queue {
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
     tag_book: RefCell<tags::Book>,
+    tag_filter: gio::SimpleAction,
+    tag_selector: glib::WeakRef<gtk::MenuButton>,
+    row_ids: RefCell<HashMap<adw::ActionRow, String>>,
     recent: RefCell<VecDeque<serde_json::Value>>,
 }
 
@@ -309,6 +312,13 @@ impl Queue {
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
+            tag_filter: gio::SimpleAction::new_stateful(
+                "tag-filter",
+                Some(glib::VariantTy::STRING),
+                &"".to_variant(),
+            ),
+            tag_selector: library.tags.downgrade(),
+            row_ids: RefCell::default(),
             recent: RefCell::default(),
         })
     }
@@ -483,6 +493,9 @@ impl Queue {
                 queue.pump();
             }
         });
+        self.row_ids
+            .borrow_mut()
+            .insert(entry.row.clone(), entry.job.borrow().id().to_owned());
         list.prepend(&entry.row);
         stack.set_visible_child_name("downloads");
         self.entries.borrow_mut().push(entry);
@@ -759,11 +772,112 @@ impl Queue {
         }
     }
 
-    fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
-        if let Some(entry) = self.find_transfer(row) {
-            return Some(entry.job.borrow().id().to_owned());
+    pub fn attach_tag_filter(self: &Rc<Self>, library: &ui::Library) {
+        self.tag_filter.connect_activate(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |action, target| {
+                if let Some(target) = target {
+                    action.set_state(target);
+                    queue.refresh_tag_label();
+                    queue.refresh_tag_results();
+                }
+            }
+        ));
+        library.window.add_action(&self.tag_filter);
+        ui::action(
+            &library.window,
+            "manage-tags",
+            &[],
+            glib::clone!(
+                #[weak(rename_to = queue)]
+                self,
+                move || {
+                    if let Some(parent) = queue.parent() {
+                        queue.manage_tags(&parent);
+                    }
+                }
+            ),
+        );
+        library.attach_filter(self);
+        self.refresh_tag_menu();
+    }
+
+    fn refresh_tag_menu(&self) {
+        let Some(button) = self.tag_selector.upgrade() else {
+            return;
+        };
+        let names = self.tag_book.borrow().names();
+        let current = self.tag_filter.state().unwrap();
+        if !names.iter().any(|name| current.str() == Some(name)) {
+            self.tag_filter.set_state(&"".to_variant());
         }
-        self.find_history(row)?.id
+        let filter = gio::Menu::new();
+        for (label, value) in std::iter::once(("Todas las etiquetas", ""))
+            .chain(names.iter().map(|name| (name.as_str(), name.as_str())))
+        {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some("win.tag-filter"), Some(&value.to_variant()));
+            filter.append_item(&item);
+        }
+        let menu = gio::Menu::new();
+        menu.append_section(None, &filter);
+        let actions = gio::Menu::new();
+        actions.append(Some("Gestionar etiquetas…"), Some("win.manage-tags"));
+        menu.append_section(None, &actions);
+        button.set_menu_model(Some(&menu));
+        self.refresh_tag_label();
+    }
+
+    fn refresh_tag_results(&self) {
+        self.invalidate();
+        if let Some(list) = self.list.upgrade() {
+            for row in list.selected_rows() {
+                if !row.is_child_visible() {
+                    list.unselect_row(&row);
+                }
+            }
+        }
+        self.update_details();
+    }
+
+    fn refresh_tag_label(&self) {
+        if let Some(button) = self.tag_selector.upgrade() {
+            let state = self.tag_filter.state().unwrap();
+            let tag = state.str().unwrap();
+            let label = if tag.is_empty() {
+                "Etiquetas".into()
+            } else if tag.chars().count() > 16 {
+                format!("{}…", tag.chars().take(15).collect::<String>())
+            } else {
+                tag.to_owned()
+            };
+            button.set_label(&label);
+            let description = if tag.is_empty() {
+                "Filtrar por etiquetas".to_owned()
+            } else {
+                format!("Filtrar por etiquetas · {tag}")
+            };
+            button.set_tooltip_text(Some(&description));
+            ui::accessible_label(&button, &description);
+        }
+    }
+
+    pub fn matches_tag(&self, row: &adw::ActionRow) -> bool {
+        let state = self.tag_filter.state().unwrap();
+        let tag = state.str().unwrap();
+        tag.is_empty()
+            || self.row_ids.borrow().get(row).is_some_and(|id| {
+                self.tag_book
+                    .borrow()
+                    .for_download(id)
+                    .iter()
+                    .any(|name| name == tag)
+            })
+    }
+
+    fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
+        self.row_ids.borrow().get(row).cloned()
     }
 
     fn tags_for_id(&self, id: Option<&str>) -> Vec<String> {
@@ -776,6 +890,8 @@ impl Queue {
         match tags::Store::user().update(operation) {
             Ok(book) => {
                 *self.tag_book.borrow_mut() = book;
+                self.refresh_tag_menu();
+                self.refresh_tag_results();
                 true
             }
             Err(error) => {
@@ -1629,6 +1745,9 @@ impl Queue {
             .map_or_else(|| "—".into(), |bytes| glib::format_size(bytes).to_string());
         columns.set_transfer(&amount, "—", "");
         self.attach_open(columns, &entry);
+        if let Some(id) = &entry.id {
+            self.row_ids.borrow_mut().insert(row.clone(), id.clone());
+        }
         self.history.borrow_mut().push(HistoryRow {
             row: row.clone(),
             entry,
@@ -1718,6 +1837,7 @@ impl Queue {
     }
 
     fn remove_row(&self, row: &adw::ActionRow) {
+        self.row_ids.borrow_mut().remove(row);
         if let Some(list) = self.list.upgrade() {
             list.remove(row);
             if list.first_child().is_none() {
