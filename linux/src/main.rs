@@ -15,6 +15,8 @@ mod torrent;
 mod torrent_dialog;
 mod traffic;
 mod ui;
+mod vpn;
+mod vpn_dialog;
 use gtk::glib;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -105,6 +107,7 @@ fn build_ui(app: &adw::Application) {
         move |window| queue.close_when_idle(window)
     ));
     queue.load_tags();
+    queue.attach_tag_filter(&library);
     queue.restore();
     queue.attach_automation();
     queue.attach_header(&library);

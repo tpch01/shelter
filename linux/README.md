@@ -29,7 +29,9 @@ a torrent URL, or a magnet. Choose files, sequential mode, and which trackers
 to use before queuing. The active torrent's row menu shows trackers and can
 reannounce. Pause the torrent to edit its trackers from the row menu.
 The desktop entry advertises torrent files and magnet links.
-Shelter runs one torrent at a time alongside HTTP and media downloads. Pause
+Torrents share the same queue limit as HTTP and media downloads. When a configured
+incoming port is occupied by a Shelter worker, additional torrents use distinct
+ports. The configured upload limit is divided between active torrent workers. Pause
 and cancel preserve private engine state for a later retry. After completion,
 Shelter publishes the selected files without overwriting existing files.
 
@@ -64,7 +66,7 @@ Unlimited removes the cap, and Custom accepts a limit in KiB/s. Shelter divides
 the active cap between the HTTP budget and running external engines. yt-dlp
 restarts with its saved fragments when its share changes.
 
-**Preferencias → Red y torrents** sets the HTTP proxy, torrent upload policy, upload cap,
+**Preferencias → Red** sets the HTTP proxy, torrent upload policy, upload cap,
 incoming port, network interface, IP blocklist, and import folder. The proxy
 accepts an HTTP endpoint without credentials. The blocklist accepts IPv4 and
 IPv6 addresses and CIDRs, one per line. A new `.torrent` in the import folder
@@ -73,17 +75,24 @@ on enables file uploads during transfers and lets each new torrent opt into
 seeding at a specific ratio.
 
 For torrent routing through an existing VPN, enter the operating system's VPN
-interface, such as `wg0` or `tun0`. Shelter requires that interface to be up
-with an assigned address, binds the engine to it, and stops the transfer if
-the address set changes or the interface disappears. This binding covers
-torrents and remote torrent metadata. Host DNS and the VPN connection itself
-remain managed by the operating system. Applying a new proxy or torrent
-policy pauses affected downloads until resumed.
+interface in **Preferencias → Red**, such as `wg0` or `tun0`. Shelter
+binds the engine to the specified interface and stops the transfer if the
+addresses change or the interface disappears. Host DNS follows the operating
+system's configuration.
+
+On Linux with NetworkManager, use **VPN para torrents…** to select, import,
+connect, or disconnect a VPN profile. Import accepts WireGuard `.conf` and
+OpenVPN `.ovpn` profiles supported by NetworkManager. Install `nmcli` and
+the NetworkManager OpenVPN plugin if using OpenVPN. NetworkManager handles
+connection credentials and permissions. Enter the corresponding tunnel
+interface in **Red**. A selected profile must be active and the interface
+available before Shelter starts torrent transfers or fetches remote
+metadata. Changing the profile or the connection settings pauses affected
+transfers. Resume them once the connection is ready.
 
 Request headers are kept in memory. The history and unfinished transfer
 records use private file permissions. The history can retain source URLs
-for downloading again, or omit them from new entries through **Preferencias →
-Red y torrents**. Unfinished jobs keep their sources for recovery. The app
+for downloading again, or omit them from new entries through **Preferencias → Red**. Unfinished jobs keep their sources for recovery. The app
 suppresses raw engine diagnostics, which can contain URLs and tracker data.
 
 The table shows the name, status, transfer progress, source, speed, and creation
@@ -94,7 +103,9 @@ The sidebar stays visible at every window size. Use the magnifying glass in
 its header to show or hide the search field, or press Esc to close it. The
 other header button opens the main menu with preferences, keyboard shortcuts
 and information about Shelter.
-Use the sidebar to switch between download states.
+Use the sidebar to switch between download states. The **Etiquetas** menu in
+the header filters both current and historical downloads alongside text search
+and the selected state.
 Select a download to open its details on the right. Copy the original link
 or edit tags from the panel. Activity shows the creation, first recorded start,
 and completion times when available. In narrow windows, details temporarily use
@@ -123,7 +134,7 @@ Run `make browser` to create unpacked extensions under `target/browser`.
 `PREFIX/share/shelter/browser`. In Firefox, load the Firefox manifest as a
 temporary add-on from **about:debugging → This Firefox**. In Chromium or
 Chrome, enable **Developer mode** under **Extensions** and load the Chromium
-directory unpacked. Register the connection from **Preferencias → Integraciones**
+directory unpacked. Register the connection from **Preferencias → Navegadores**
 or run `shelter-browser --install firefox`, `--install chromium` or
 `--install chrome` with the installed host executable. The extension adds
 **Download with Shelter** to the link context menu and can send the current

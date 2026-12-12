@@ -7,7 +7,7 @@ use gtk::{gio, glib};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -143,6 +143,7 @@ fn next_waiting(statuses: &[Status], limit: u32) -> Option<usize> {
 }
 
 struct Worker {
+    torrent_port: u16,
     cancelled: Arc<AtomicBool>,
     paused: Arc<(Mutex<bool>, Condvar)>,
     reannounce: Arc<AtomicBool>,
@@ -260,9 +261,13 @@ pub struct Queue {
     torrent_watch: RefCell<Option<gtk::gio::FileMonitor>>,
     closing: Cell<bool>,
     traffic: Arc<traffic::Meter>,
+    torrent_uploads: Arc<traffic::Meter>,
     entries: RefCell<Vec<Rc<Entry>>>,
     history: RefCell<Vec<HistoryRow>>,
     tag_book: RefCell<tags::Book>,
+    tag_filter: gio::SimpleAction,
+    tag_selector: glib::WeakRef<gtk::MenuButton>,
+    row_ids: RefCell<HashMap<adw::ActionRow, String>>,
     recent: RefCell<VecDeque<serde_json::Value>>,
 }
 
@@ -281,6 +286,9 @@ impl Queue {
             eprintln!("Could not load Shelter queue preferences: {error}");
             Settings::default()
         });
+        let torrent_upload_rate = network
+            .as_ref()
+            .map_or(0, |settings| u64::from(settings.torrent_upload_kib) * 1024);
         Rc::new(Self {
             list: library.list.downgrade(),
             stack: library.stack.downgrade(),
@@ -306,9 +314,17 @@ impl Queue {
             traffic: Arc::new(traffic::Meter::new(
                 settings.traffic_mode.rate(settings.custom_traffic_kib),
             )),
+            torrent_uploads: Arc::new(traffic::Meter::new(torrent_upload_rate)),
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
+            tag_filter: gio::SimpleAction::new_stateful(
+                "tag-filter",
+                Some(glib::VariantTy::STRING),
+                &"".to_variant(),
+            ),
+            tag_selector: library.tags.downgrade(),
+            row_ids: RefCell::default(),
             recent: RefCell::default(),
         })
     }
@@ -483,6 +499,9 @@ impl Queue {
                 queue.pump();
             }
         });
+        self.row_ids
+            .borrow_mut()
+            .insert(entry.row.clone(), entry.job.borrow().id().to_owned());
         list.prepend(&entry.row);
         stack.set_visible_child_name("downloads");
         self.entries.borrow_mut().push(entry);
@@ -495,22 +514,9 @@ impl Queue {
         }
         loop {
             let entries = self.entries.borrow();
-            let torrent_running = entries
-                .iter()
-                .any(|entry| entry.status.get().holds_slot() && entry.job.borrow().is_torrent());
             let states = entries
                 .iter()
-                .map(|entry| {
-                    let status = entry.status.get();
-                    if torrent_running
-                        && status == Status::Waiting
-                        && entry.job.borrow().is_torrent()
-                    {
-                        Status::Paused
-                    } else {
-                        status
-                    }
-                })
+                .map(|entry| entry.status.get())
                 .collect::<Vec<_>>();
             let Some(index) = next_waiting(&states, self.settings.get().limit) else {
                 return;
@@ -523,7 +529,7 @@ impl Queue {
     }
 
     fn start(self: &Rc<Self>, entry: &Rc<Entry>) {
-        let (proxy, torrent_policy) = match self.network().and_then(|settings| {
+        let (proxy, mut torrent_policy) = match self.network().and_then(|settings| {
             let proxy = settings.proxy_url()?;
             let policy = torrent::Policy::from_settings(&settings, proxy.clone());
             Ok((proxy, policy))
@@ -539,6 +545,18 @@ impl Queue {
             }
         };
         let mut job = entry.job.borrow().clone();
+        if job.is_torrent() {
+            torrent_policy.upload_budget = Some(self.torrent_uploads.clone());
+            if self.entries.borrow().iter().any(|entry| {
+                entry
+                    .worker
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|worker| worker.torrent_port == torrent_policy.port)
+            }) {
+                torrent_policy.port = 0;
+            }
+        }
         job.queue_state = direct::QueueState::Interrupted;
         job.started_at
             .get_or_insert_with(|| glib::real_time().max(0) as u64);
@@ -558,6 +576,11 @@ impl Queue {
         let paused = Arc::new((Mutex::new(false), Condvar::new()));
         let reannounce = Arc::new(AtomicBool::new(false));
         *entry.worker.borrow_mut() = Some(Worker {
+            torrent_port: if job.is_torrent() {
+                torrent_policy.port
+            } else {
+                0
+            },
             cancelled: cancelled.clone(),
             paused: paused.clone(),
             reannounce: reannounce.clone(),
@@ -759,11 +782,112 @@ impl Queue {
         }
     }
 
-    fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
-        if let Some(entry) = self.find_transfer(row) {
-            return Some(entry.job.borrow().id().to_owned());
+    pub fn attach_tag_filter(self: &Rc<Self>, library: &ui::Library) {
+        self.tag_filter.connect_activate(glib::clone!(
+            #[weak(rename_to = queue)]
+            self,
+            move |action, target| {
+                if let Some(target) = target {
+                    action.set_state(target);
+                    queue.refresh_tag_label();
+                    queue.refresh_tag_results();
+                }
+            }
+        ));
+        library.window.add_action(&self.tag_filter);
+        ui::action(
+            &library.window,
+            "manage-tags",
+            &[],
+            glib::clone!(
+                #[weak(rename_to = queue)]
+                self,
+                move || {
+                    if let Some(parent) = queue.parent() {
+                        queue.manage_tags(&parent);
+                    }
+                }
+            ),
+        );
+        library.attach_filter(self);
+        self.refresh_tag_menu();
+    }
+
+    fn refresh_tag_menu(&self) {
+        let Some(button) = self.tag_selector.upgrade() else {
+            return;
+        };
+        let names = self.tag_book.borrow().names();
+        let current = self.tag_filter.state().unwrap();
+        if !names.iter().any(|name| current.str() == Some(name)) {
+            self.tag_filter.set_state(&"".to_variant());
         }
-        self.find_history(row)?.id
+        let filter = gio::Menu::new();
+        for (label, value) in std::iter::once(("Todas las etiquetas", ""))
+            .chain(names.iter().map(|name| (name.as_str(), name.as_str())))
+        {
+            let item = gio::MenuItem::new(Some(label), None);
+            item.set_action_and_target_value(Some("win.tag-filter"), Some(&value.to_variant()));
+            filter.append_item(&item);
+        }
+        let menu = gio::Menu::new();
+        menu.append_section(None, &filter);
+        let actions = gio::Menu::new();
+        actions.append(Some("Gestionar etiquetas…"), Some("win.manage-tags"));
+        menu.append_section(None, &actions);
+        button.set_menu_model(Some(&menu));
+        self.refresh_tag_label();
+    }
+
+    fn refresh_tag_results(&self) {
+        self.invalidate();
+        if let Some(list) = self.list.upgrade() {
+            for row in list.selected_rows() {
+                if !row.is_child_visible() {
+                    list.unselect_row(&row);
+                }
+            }
+        }
+        self.update_details();
+    }
+
+    fn refresh_tag_label(&self) {
+        if let Some(button) = self.tag_selector.upgrade() {
+            let state = self.tag_filter.state().unwrap();
+            let tag = state.str().unwrap();
+            let label = if tag.is_empty() {
+                "Etiquetas".into()
+            } else if tag.chars().count() > 16 {
+                format!("{}…", tag.chars().take(15).collect::<String>())
+            } else {
+                tag.to_owned()
+            };
+            button.set_label(&label);
+            let description = if tag.is_empty() {
+                "Filtrar por etiquetas".to_owned()
+            } else {
+                format!("Filtrar por etiquetas · {tag}")
+            };
+            button.set_tooltip_text(Some(&description));
+            ui::accessible_label(&button, &description);
+        }
+    }
+
+    pub fn matches_tag(&self, row: &adw::ActionRow) -> bool {
+        let state = self.tag_filter.state().unwrap();
+        let tag = state.str().unwrap();
+        tag.is_empty()
+            || self.row_ids.borrow().get(row).is_some_and(|id| {
+                self.tag_book
+                    .borrow()
+                    .for_download(id)
+                    .iter()
+                    .any(|name| name == tag)
+            })
+    }
+
+    fn tag_id(&self, row: &adw::ActionRow) -> Option<String> {
+        self.row_ids.borrow().get(row).cloned()
     }
 
     fn tags_for_id(&self, id: Option<&str>) -> Vec<String> {
@@ -776,6 +900,8 @@ impl Queue {
         match tags::Store::user().update(operation) {
             Ok(book) => {
                 *self.tag_book.borrow_mut() = book;
+                self.refresh_tag_menu();
+                self.refresh_tag_results();
                 true
             }
             Err(error) => {
@@ -1629,6 +1755,9 @@ impl Queue {
             .map_or_else(|| "—".into(), |bytes| glib::format_size(bytes).to_string());
         columns.set_transfer(&amount, "—", "");
         self.attach_open(columns, &entry);
+        if let Some(id) = &entry.id {
+            self.row_ids.borrow_mut().insert(row.clone(), id.clone());
+        }
         self.history.borrow_mut().push(HistoryRow {
             row: row.clone(),
             entry,
@@ -1718,6 +1847,7 @@ impl Queue {
     }
 
     fn remove_row(&self, row: &adw::ActionRow) {
+        self.row_ids.borrow_mut().remove(row);
         if let Some(list) = self.list.upgrade() {
             list.remove(row);
             if list.first_child().is_none() {
@@ -2558,12 +2688,26 @@ impl Queue {
         self.settings.get().media_format
     }
 
+    pub fn pause_torrents(self: &Rc<Self>) {
+        let active = self
+            .entries
+            .borrow()
+            .iter()
+            .filter(|entry| entry.status.get() == Status::Active && entry.job.borrow().is_torrent())
+            .cloned()
+            .collect::<Vec<_>>();
+        for entry in active {
+            self.pause(&entry);
+        }
+    }
+
     pub fn save_network(self: &Rc<Self>, settings: network::Settings) -> io::Result<bool> {
         let old = self.network().ok();
-        settings.save(&self.network_path)?;
+        settings.save(&self.network_path, old.as_ref())?;
         let route_changed = old.as_ref().is_some_and(|old| old.proxy != settings.proxy);
         let torrent_changed = old.as_ref().is_some_and(|old| {
             old.torrent_interface != settings.torrent_interface
+                || old.torrent_vpn != settings.torrent_vpn
                 || old.torrent_uploads != settings.torrent_uploads
                 || old.torrent_upload_kib != settings.torrent_upload_kib
                 || old.torrent_port != settings.torrent_port
@@ -2579,6 +2723,8 @@ impl Queue {
             })
             .cloned()
             .collect();
+        self.torrent_uploads
+            .set_rate(u64::from(settings.torrent_upload_kib) * 1024);
         *self.network.borrow_mut() = Ok(settings);
         let paused = !active.is_empty();
         for entry in active {

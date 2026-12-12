@@ -80,7 +80,9 @@ interfaz del punto 3.
 - [x] Vigilar una carpeta para abrir el diálogo de importación y configurar el puerto entrante.
 - [x] Declarar asociaciones de torrents y magnets en el lanzador de Linux.
 - [x] Guardar el estado del motor aparte y publicar únicamente los archivos seleccionados sin sobreescribir archivos existentes.
-- [ ] Verificar en Fedora la compilación de aria2-next y las asociaciones. En macOS se validaron la selección, la pausa, la recuperación y el bloqueo de subidas con un `.torrent`. La prueba local de magnet agotó el tiempo esperando metadatos.
+- [x] Previsualizar un magnet y descargar únicamente el archivo seleccionado desde un par local de prueba.
+- [x] Ejecutar varios torrents dentro del límite de concurrencia y distribuir el límite de subida entre los motores activos.
+- [ ] Verificar en Fedora la compilación de aria2-next, las asociaciones y los magnets públicos. Las pruebas locales de `.torrent` y magnet pasaron en macOS.
 
 ## 7. Red, velocidad y privacidad
 
@@ -88,10 +90,10 @@ interfaz del punto 3.
 - [x] Configurar de una a ocho conexiones por descarga HTTP.
 - [x] Configurar proxy HTTP e interfaz para torrents y sus metadatos.
 - [x] Importar una lista local de bloqueo de IPv4 e IPv6 para torrents.
-- [x] Evaluar la alternativa de enlazar torrents a una VPN administrada por Linux y documentar su alcance.
+- [x] Seleccionar, importar, conectar y desconectar perfiles de VPN desde Shelter mediante NetworkManager en Linux.
 - [x] Exigir que la interfaz elegida exista al arrancar el motor y detenerlo si cambian sus direcciones.
 - [x] Mantener las cabeceras en memoria y permitir omitir los enlaces de las nuevas entradas del historial.
-- [ ] Verificar con una VPN en Linux la caída y reconexión, incluyendo tráfico de pares, trackers y DNS. La prueba local comprobó el rechazo de una interfaz inexistente.
+- [ ] Verificar la importación y las conexiones de WireGuard y OpenVPN en Linux, incluida la caída y la reconexión del túnel. El DNS del equipo sigue la configuración del sistema.
 
 El código de Harbor contiene controles individuales de límites, pero su interfaz está desactivada por una bandera de función en esta copia.
 

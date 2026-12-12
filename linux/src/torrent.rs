@@ -4,6 +4,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::error::Error;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
@@ -12,13 +13,17 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_METADATA: usize = 4 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Selection {
@@ -78,8 +83,10 @@ pub struct Policy {
     pub uploads: bool,
     pub port: u16,
     pub upload_rate: u64,
+    pub upload_budget: Option<Arc<crate::traffic::Meter>>,
     pub proxy: Option<Url>,
     pub interface: Option<String>,
+    vpn: Option<String>,
     pub blocklist: PathBuf,
 }
 
@@ -89,11 +96,28 @@ impl Policy {
             uploads: settings.torrent_uploads,
             port: settings.torrent_port,
             upload_rate: u64::from(settings.torrent_upload_kib) * 1024,
+            upload_budget: None,
             proxy,
             interface: (!settings.torrent_interface.is_empty())
                 .then(|| settings.torrent_interface.clone()),
+            vpn: settings.torrent_vpn.clone(),
             blocklist: settings.blocklist.clone(),
         }
+    }
+    fn check_vpn(&self) -> io::Result<()> {
+        if let Some(profile) = &self.vpn {
+            let interface = self.interface.as_deref().ok_or_else(|| {
+                io::Error::other("Indica la interfaz de la VPN en Preferencias → Red.")
+            })?;
+            crate::vpn::check_device(profile, interface)?;
+        }
+        Ok(())
+    }
+
+    fn upload_limit(&self) -> u64 {
+        self.upload_budget
+            .as_ref()
+            .map_or(self.upload_rate, |budget| budget.external_rate())
     }
 }
 
@@ -112,6 +136,8 @@ struct Daemon {
     url: String,
     token: String,
     binding: Option<(String, Vec<IpAddr>)>,
+    vpn: Option<String>,
+    vpn_checked: Cell<Instant>,
 }
 
 impl Daemon {
@@ -124,16 +150,18 @@ impl Daemon {
         check: &impl Fn() -> Result<()>,
     ) -> Result<Self> {
         private_directory(state)?;
+        static STARTUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _startup = STARTUP.lock().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        drop(listener);
-        let peer_port = if preview || policy.port == 0 {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-                .local_addr()?
-                .port()
+        let peer_listener = if preview || policy.port == 0 || policy.port == port {
+            Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)
         } else {
-            policy.port
+            None
         };
+        let peer_port = peer_listener.as_ref().map_or(Ok(policy.port), |listener| {
+            listener.local_addr().map(|address| address.port())
+        })?;
         let secret = gtk::glib::uuid_string_random();
         let config = state.join("runtime.conf");
         let mut config = fs::OpenOptions::new()
@@ -146,13 +174,19 @@ impl Daemon {
         use std::io::Write;
         writeln!(config, "rpc-secret={secret}")?;
         drop(config);
-        let binding = policy
-            .interface
-            .as_ref()
-            .map(|name| {
-                network::interface_addresses(name).map(|addresses| (name.clone(), addresses))
-            })
-            .transpose()?;
+        let offline_preview = preview && !network;
+        let binding = if offline_preview {
+            None
+        } else {
+            policy.check_vpn()?;
+            policy
+                .interface
+                .as_ref()
+                .map(|name| {
+                    network::interface_addresses(name).map(|addresses| (name.clone(), addresses))
+                })
+                .transpose()?
+        };
         let session = state.join("session");
         let mut command = Command::new("aria2-next");
         command
@@ -182,9 +216,12 @@ impl Daemon {
                 "--bt-enable-uploads={}",
                 policy.uploads && !preview
             ))
-            .arg(format!("--max-overall-upload-limit={}", policy.upload_rate))
+            .arg(format!(
+                "--max-overall-upload-limit={}",
+                policy.upload_limit()
+            ))
             .arg(format!("--max-overall-download-limit={download_rate}"));
-        if let Some(interface) = &policy.interface {
+        if let Some((interface, _)) = &binding {
             command.arg(format!("--bt-interface={interface}"));
             command.arg(format!("--interface={interface}"));
         }
@@ -212,6 +249,8 @@ impl Daemon {
         if !preview && session.is_file() {
             command.arg("--input-file=session");
         }
+        drop(peer_listener);
+        drop(listener);
         let mut daemon = Self {
             process: Process::start(&mut command, "aria2-next")?,
             client: reqwest::blocking::Client::builder()
@@ -221,6 +260,8 @@ impl Daemon {
             url: format!("http://127.0.0.1:{port}/jsonrpc"),
             token: format!("token:{secret}"),
             binding,
+            vpn: (!offline_preview).then(|| policy.vpn.clone()).flatten(),
+            vpn_checked: Cell::new(Instant::now()),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -282,6 +323,12 @@ impl Daemon {
                 .as_ref()
                 .is_ok_and(|addresses| addresses == expected)
             {
+                if let Some(profile) = &self.vpn {
+                    if self.vpn_checked.get().elapsed() >= Duration::from_secs(1) {
+                        crate::vpn::check_active(profile)?;
+                        self.vpn_checked.set(Instant::now());
+                    }
+                }
                 return Ok(());
             }
             return Err(format!(
@@ -340,6 +387,7 @@ pub fn load_source_metadata(
             .map_err(|_| "Choose a local torrent file")?;
         Some(load_local_metadata(&path)?)
     } else if matches!(source.scheme(), "http" | "https") {
+        policy.check_vpn()?;
         Some(encode_metadata(request_with_retry(
             source,
             &Default::default(),
@@ -386,7 +434,7 @@ fn preview_in(
 ) -> Result<Preview> {
     let payload = root.join("payload");
     private_directory(&payload)?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + METADATA_TIMEOUT;
     let check = || {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Torrent preview cancelled".into());
@@ -500,6 +548,11 @@ pub fn download(
     private_directory(root)?;
     let payload = root.join("payload");
     private_directory(&payload)?;
+    let _upload = policy
+        .upload_budget
+        .as_ref()
+        .map(|budget| budget.register(true));
+    let mut upload_limit = policy.upload_limit();
     let mut rate = controls
         .traffic
         .map_or(0, crate::traffic::Meter::external_rate);
@@ -518,7 +571,7 @@ pub fn download(
         let mut options = json!({
             "dir": payload,
             "gid": gid,
-            "pause": "true",
+            "pause": (!is_magnet(source) || selection.metadata.is_some()).to_string(),
             "pause-metadata": "true",
             "force-sequential": selection.sequential.to_string(),
             "bt-tracker": selection.added_trackers.join(","),
@@ -537,6 +590,8 @@ pub fn download(
     }
     let mut previous_bytes = None;
     let mut reported_files = false;
+    let mut metadata_deadline = (is_magnet(source) && selection.metadata.is_none())
+        .then(|| Instant::now() + METADATA_TIMEOUT);
     loop {
         if let Err(error) = controls.check_stream() {
             let _ = daemon.call("aria2.forcePause", vec![json!(gid)]);
@@ -547,14 +602,24 @@ pub fn download(
         let new_rate = controls
             .traffic
             .map_or(0, crate::traffic::Meter::external_rate);
-        if rate != new_rate {
+        let new_upload_limit = policy.upload_limit();
+        if rate != new_rate || upload_limit != new_upload_limit {
             daemon.call(
                 "aria2.changeGlobalOption",
-                vec![json!({"max-overall-download-limit": new_rate.to_string()})],
+                vec![json!({
+                    "max-overall-download-limit": new_rate.to_string(),
+                    "max-overall-upload-limit": new_upload_limit.to_string(),
+                })],
             )?;
             rate = new_rate;
+            upload_limit = new_upload_limit;
         }
         let status = daemon.status(gid)?;
+        if status["bittorrent"]["info"]["name"].is_string() {
+            metadata_deadline = None;
+        } else if metadata_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("Torrent metadata lookup timed out".into());
+        }
         if !reported_files {
             if let Some(name) = status["bittorrent"]["info"]["name"].as_str() {
                 let entries = files(&status, &payload)?;
@@ -597,6 +662,9 @@ pub fn download(
                     files: selected,
                     bytes,
                 });
+            }
+            Some("paused") if !status["bittorrent"]["info"]["name"].is_string() => {
+                daemon.call("aria2.unpause", vec![json!(gid)])?;
             }
             Some("paused") => {
                 let mut options = json!({
@@ -646,6 +714,152 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{mpsc, Condvar, Mutex};
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn previews_and_downloads_a_magnet_from_a_local_peer() {
+        let root = std::env::temp_dir().join(format!(
+            "shelter-magnet-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        private_directory(&root).unwrap();
+        let result = local_magnet(&root);
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn vpn_profile_requires_a_tunnel_interface_before_opening_a_torrent() {
+        let policy = Policy {
+            vpn: Some("aa1f76bc-a105-474d-b501-889ecf79948a".into()),
+            ..Policy::default()
+        };
+        let error = policy.check_vpn().unwrap_err();
+        assert!(error.to_string().contains("interfaz"));
+    }
+
+    fn local_magnet(root: &Path) -> Result<()> {
+        let payload = root.join("seed");
+        let original = payload.join("magnet-fixture");
+        fs::create_dir_all(&original)?;
+        let body = b"Shelter magnet fixture";
+        let first = [0; 16384];
+        fs::write(original.join("a.bin"), first)?;
+        fs::write(original.join("b.bin"), body)?;
+        let mut info = format!(
+            "d5:filesld6:lengthi16384e4:pathl5:a.bineed6:lengthi{}e4:pathl5:b.bineee4:name14:magnet-fixture12:piece lengthi16384e6:pieces40:",
+            body.len()
+        ).into_bytes();
+        for piece in [first.as_slice(), body.as_slice()] {
+            let mut checksum = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha1).unwrap();
+            checksum.update(piece);
+            info.extend(checksum.digest());
+        }
+        info.push(b'e');
+        let hash =
+            gtk::glib::compute_checksum_for_data(gtk::glib::ChecksumType::Sha1, &info).unwrap();
+        let mut metainfo = b"d4:info".to_vec();
+        metainfo.extend(info);
+        metainfo.push(b'e');
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        #[cfg(target_os = "macos")]
+        let interface = "lo0";
+        #[cfg(target_os = "linux")]
+        let interface = "lo";
+        let policy = Policy {
+            interface: Some(interface.into()),
+            ..Policy::default()
+        };
+        let seeder = Daemon::start(
+            &root.join("seeder"),
+            &Policy {
+                port,
+                uploads: true,
+                ..policy.clone()
+            },
+            false,
+            false,
+            0,
+            &|| Ok(()),
+        )?;
+        let torrent_file = root.join("fixture.torrent");
+        fs::write(&torrent_file, &metainfo)?;
+        let source = Url::from_file_path(torrent_file).unwrap();
+        let gid = seeder.add(
+            &source,
+            Some(&STANDARD.encode(metainfo)),
+            json!({
+                "dir": payload, "check-integrity": "true", "seed-time": "2",
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seeder.status(&gid)?["seeder"].as_str() != Some("true") {
+            if Instant::now() > deadline {
+                return Err("Local seeder did not become available".into());
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let source = Url::parse(&format!("magnet:?xt=urn:btih:{hash}&x.pe=127.0.0.1:{port}"))?;
+        let cancelled = AtomicBool::new(false);
+        let preview = preview(&source, &policy, &cancelled)?;
+        assert_eq!(preview.title, "magnet-fixture");
+        assert_eq!(preview.files.len(), 2);
+        let selected = preview
+            .files
+            .into_iter()
+            .find(|file| file.path.ends_with("b.bin"))
+            .unwrap()
+            .index;
+        let mut job = crate::direct::Job::new(&source, root.to_owned(), false, false).with_torrent(
+            Selection {
+                title: preview.title,
+                metadata: preview.metadata,
+                files: vec![selected],
+                sequential: false,
+                seed_ratio: None,
+                added_trackers: vec![],
+                excluded_trackers: vec![],
+                tracker_urls: preview.trackers,
+            },
+        );
+        let (updates, _receiver) = mpsc::channel();
+        let paused = (Mutex::new(false), Condvar::new());
+        let store = root.join("records");
+        job.save(&store)?;
+        let reannounce = AtomicBool::new(false);
+        let controls = Controls {
+            cancelled: &cancelled,
+            paused: &paused,
+            updates: &updates,
+            yield_when_paused: true,
+            traffic: None,
+            torrent: Some((&policy, &reannounce)),
+            proxy: None,
+        };
+        let armed = AtomicBool::new(true);
+        let path = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while armed.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                if armed.load(Ordering::Relaxed) {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+            let found =
+                crate::direct::download(&mut job, &store, &Default::default(), false, &controls)
+                    .map_err(|error| error.to_string());
+            armed.store(false, Ordering::Relaxed);
+            found
+        })?;
+        assert_eq!(path.file_name().unwrap(), "b.bin");
+        assert_eq!(fs::read(path)?, body);
+        assert!(!root.join("a.bin").exists());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the patched aria2-next runtime on PATH"]
