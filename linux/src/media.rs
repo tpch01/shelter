@@ -288,6 +288,7 @@ pub fn download(
             if !outputs.is_empty() {
                 return Ok(outputs);
             }
+            fs::remove_file(&complete)?;
         }
         let outputs = recorded_outputs(&record)?;
         if !selection.collection && !outputs.is_empty() {
