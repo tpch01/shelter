@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="linux/data/shelter-lighthouse-gnome-color.png" alt="Shelter logo" width="128" />
+  <img src="data/shelter-lighthouse-gnome-color.png" alt="Shelter logo" width="128" />
 
   <h1>Shelter</h1>
 </div>
@@ -14,12 +14,12 @@ RPM, DEB and AppImage packages are planned; there are no Shelter releases availa
 
 ## Development
 
-See the [Linux prototype instructions](linux/README.md). The original macOS source and its supporting files are retained in this repository as a reference. The [original Harbor README](docs/README-upstream-harbor.md) describes the upstream project, not Shelter releases.
+See the [Linux development instructions](USAGE.md) for building and running Shelter, and the [torrent runtime instructions](torrent-runtime/README.md) for building the patched engine.
 
 Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Origin and license
 
-Shelter contains code and other material from [Harbor by thsnkhn and its contributors](https://github.com/thsnkhn/harbor). Shelter is a modified, independent project and is not an official Harbor release. See [NOTICE.md](NOTICE.md) for provenance and third-party licensing information.
+See [NOTICE.md](NOTICE.md) for project attribution and third-party licensing information.
 
 The project is distributed under the [GNU General Public License, version 3](LICENSE). Third-party components may have their own licenses and notices.

@@ -1,32 +1,11 @@
-# macOS
+# Local files
 .DS_Store
-
-# Xcode user state
-*.xcuserstate
-xcuserdata/
-
-# Build artifacts
-.build/
-linux/target/
-DerivedData/
-build/
-*.xcarchive
-*.dSYM
-*.dSYM.zip
-*.xcresult
-*.ipa
-*.pkg
-*.dmg
-*.xcent
-*.p12
-*.p8
-*.cer
-*.mobileprovision
 Secrets/
 .env
 .env.*
 .worktrees/
-
-# Misc
-*.moved-aside
 __pycache__/
+
+# Build artifacts
+/target/
+/build/
