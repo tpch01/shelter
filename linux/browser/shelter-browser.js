@@ -30,19 +30,9 @@ async function handoffDownload(download) {
     // The download may already have completed or the browser may not support pausing it.
   }
 
-  let cookies = [];
-  try {
-    cookies = await browserAPI.cookies.getAll({ url: download.url });
-  } catch {
-    // The browser may deny cookie access for this URL.
-  }
-  const values = [];
-  if (download.referrer) values.push(`Referer: ${download.referrer}`);
-  values.push(`User-Agent: ${navigator.userAgent}`);
-  if (cookies.length) {
-    values.push(`Cookie: ${cookies.map(({ name, value }) => `${name}=${value}`).join("; ")}`);
-  }
-  const headers = values.length ? values.join("\n") : undefined;
+  const headers = isTorrentURL(download.url)
+    ? undefined
+    : await headersFor(download.url, download.referrer);
   try {
     const reply = await browserAPI.runtime.sendNativeMessage(host, {
       url: download.url,
@@ -72,9 +62,12 @@ async function send(url, tab) {
 
   try {
     const mediaFormat = isKnownMediaURL(url) ? "best" : undefined;
+    const headers =
+      mediaFormat || isTorrentURL(url) ? undefined : await headersFor(url, tab?.url);
     const reply = await browserAPI.runtime.sendNativeMessage(host, {
       url,
       ...(mediaFormat ? { media_format: mediaFormat } : {}),
+      ...(headers ? { headers } : {}),
       request_id: crypto.randomUUID(),
     });
     if (reply.status === "ok") {
@@ -87,6 +80,23 @@ async function send(url, tab) {
   }
 }
 
+async function headersFor(url, referrer) {
+  if (!/^https?:/i.test(url)) return undefined;
+  let cookies = [];
+  try {
+    cookies = await browserAPI.cookies.getAll({ url });
+  } catch {
+    // The browser may deny cookie access for this URL.
+  }
+  const values = [];
+  if (referrer && /^https?:/i.test(referrer)) values.push(`Referer: ${referrer}`);
+  values.push(`User-Agent: ${navigator.userAgent}`);
+  if (cookies.length) {
+    values.push(`Cookie: ${cookies.map(({ name, value }) => `${name}=${value}`).join("; ")}`);
+  }
+  return values.join("\n");
+}
+
 function isKnownMediaURL(value) {
   const host = new URL(value).hostname.toLowerCase();
   return [
@@ -94,6 +104,11 @@ function isKnownMediaURL(value) {
     "x.com", "facebook.com", "fb.watch", "pinterest.com", "pin.it", "vimeo.com",
     "dailymotion.com", "reddit.com", "threads.net", "soundcloud.com", "twitch.tv",
   ].some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+function isTorrentURL(value) {
+  if (/^magnet:/i.test(value)) return true;
+  return new URL(value).pathname.toLowerCase().endsWith(".torrent");
 }
 
 async function badge(tab, text, title) {
