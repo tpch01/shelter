@@ -2,7 +2,7 @@ use crate::{download_name, media, request_with_retry, safe_filename, torrent, Up
 use reqwest::blocking::Response;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE,
-    RANGE,
+    LAST_MODIFIED, RANGE,
 };
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -20,6 +20,24 @@ use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CHECKPOINT: u64 = 4 * 1024 * 1024;
+const RETRY_DELAYS: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(60),
+];
+
+#[derive(Debug)]
+pub struct TorrentRedirect(pub String);
+
+impl std::fmt::Display for TorrentRedirect {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The server returned a torrent file")
+    }
+}
+
+impl Error for TorrentRedirect {}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -46,6 +64,8 @@ pub struct Job {
     media: Option<media::Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     media_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_collection_output: Option<MediaCollectionOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     torrent: Option<torrent::Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,7 +188,8 @@ struct Transfer {
     url: String,
     name: String,
     total: Option<u64>,
-    etag: Option<String>,
+    #[serde(default, alias = "etag")]
+    validator: Option<String>,
     committed: u64,
     device: u64,
     inode: u64,
@@ -190,6 +211,21 @@ struct TorrentOutput {
     directory: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct MediaCollectionOutput {
+    original_name: String,
+    name: String,
+    bytes: u64,
+    device: u64,
+    inode: u64,
+}
+
+impl MediaCollectionOutput {
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        meta.is_dir() && meta.dev() == self.device && meta.ino() == self.inode
+    }
+}
+
 impl TorrentOutput {
     fn matches(&self, meta: &fs::Metadata) -> bool {
         (if self.directory {
@@ -208,6 +244,8 @@ pub struct OwnedFile {
     inode: u64,
     length: u64,
     modified: (i64, i64),
+    #[serde(default)]
+    directory: bool,
 }
 
 impl OwnedFile {
@@ -237,6 +275,32 @@ impl OwnedFile {
             inode: meta.ino(),
             length: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
+            directory: false,
+        }))
+    }
+
+    fn capture_directory(
+        path: PathBuf,
+        output: &MediaCollectionOutput,
+    ) -> io::Result<Option<Self>> {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !output.matches(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The downloaded collection was changed or replaced; it was kept",
+            ));
+        }
+        Ok(Some(Self {
+            path,
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            directory: true,
         }))
     }
 
@@ -258,8 +322,11 @@ impl OwnedFile {
         }
         match self.path.symlink_metadata() {
             Ok(meta)
-                if meta.is_file()
-                    && meta.dev() == self.device
+                if (if self.directory {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                }) && meta.dev() == self.device
                     && meta.ino() == self.inode
                     && meta.len() == self.length
                     && (meta.mtime(), meta.mtime_nsec()) == self.modified =>
@@ -309,6 +376,7 @@ impl Job {
             started_at: None,
             media: None,
             media_output: None,
+            media_collection_output: None,
             torrent: None,
             torrent_output: None,
         }
@@ -429,6 +497,9 @@ impl Job {
     }
 
     fn partial(&self) -> PathBuf {
+        if self.media_collection_output.is_some() {
+            return self.media_directory();
+        }
         if let Some(name) = &self.media_output {
             return self.media_directory().join(name);
         }
@@ -497,7 +568,16 @@ impl Job {
                 inode: meta.ino(),
                 length: meta.len(),
                 modified: (meta.mtime(), meta.mtime_nsec()),
+                directory: false,
             });
+        }
+        if let Some(output) = &self.media_collection_output {
+            if path != self.directory.join(&output.name) {
+                return None;
+            }
+            return OwnedFile::capture_directory(path.to_owned(), output)
+                .ok()
+                .flatten();
         }
         let publication = self.publication.as_ref()?;
         if path != self.directory.join(&publication.name) {
@@ -528,12 +608,29 @@ impl Job {
                 trash_staging(&record.torrent_directory())?;
             }
         }
+        crate::request_headers::remove(&store.join(format!("{}.headers", self.id)))?;
         fs::remove_file(self.record(store))?;
         fs::remove_file(self.record(store).with_extension("lock"))?;
         File::open(store)?.sync_all()
     }
 
     fn trash_payload(&self) -> io::Result<()> {
+        if let Some(output) = &self.media_collection_output {
+            let partial = OwnedFile::capture_directory(self.media_directory(), output)?;
+            let final_file =
+                match OwnedFile::capture_directory(self.directory.join(&output.name), output) {
+                    Err(error)
+                        if partial.is_some() && error.kind() == io::ErrorKind::InvalidData =>
+                    {
+                        None
+                    }
+                    other => other?,
+                };
+            for file in [partial, final_file].into_iter().flatten() {
+                file.trash()?;
+            }
+            return Ok(());
+        }
         let Some(transfer) = &self.transfer else {
             return Ok(());
         };
@@ -591,6 +688,18 @@ impl Job {
             || job.media_output.as_ref().is_some_and(|name| {
                 !safe_filename(name) || job.media.is_none() || job.publication.is_none()
             })
+            || job.media_collection_output.as_ref().is_some_and(|output| {
+                !safe_filename(&output.original_name)
+                    || !safe_filename(&output.name)
+                    || job
+                        .media
+                        .as_ref()
+                        .is_none_or(|selection| !selection.collection)
+                    || job.publication.is_none()
+                    || job.transfer.as_ref().is_none_or(|transfer| {
+                        transfer.device != output.device || transfer.inode != output.inode
+                    })
+            })
             || !Url::parse(&job.source).is_ok_and(|url| valid_source(&url, job.torrent.as_ref()))
             || job.torrent_output.as_ref().is_some_and(|output| {
                 job.torrent.is_none()
@@ -602,7 +711,8 @@ impl Job {
                 .as_ref()
                 .is_some_and(|transfer| !safe_filename(&transfer.name))
             || job.publication.as_ref().is_some_and(|publication| {
-                !safe_filename(&publication.name) || job.transfer.is_none()
+                !safe_filename(&publication.name)
+                    || (job.transfer.is_none() && job.media_collection_output.is_none())
             })
         {
             return Err(io::Error::new(
@@ -868,8 +978,62 @@ fn download_media(
 ) -> Result<PathBuf> {
     controls.check_stream()?;
     let directory = job.media_directory();
+    if let Some(output) = job.media_collection_output.clone() {
+        return publish_media_collection(job, store, keep_both, &output);
+    }
     if job.publication.is_none() {
-        let name = media::download(&job.source, selection, &directory, controls)?;
+        let names = media::download(&job.source, selection, &directory, controls)?;
+        if selection.collection {
+            if names.is_empty() {
+                return Err("The media collection contains no completed files".into());
+            }
+            let mut bytes = 0_u64;
+            for name in names {
+                let path = directory.join(&name);
+                let meta = path.symlink_metadata()?;
+                if !meta.is_file() {
+                    return Err("The media engine produced an invalid collection file".into());
+                }
+                bytes = bytes.saturating_add(meta.len());
+                File::open(path)?.sync_all()?;
+            }
+            fs::remove_file(directory.join(media::OUTPUT_RECORD))?;
+            fs::remove_file(directory.join(media::COLLECTION_COMPLETE))?;
+            File::open(&directory)?.sync_all()?;
+            let meta = directory.symlink_metadata()?;
+            let name = if safe_filename(&selection.title) {
+                selection.title.clone()
+            } else {
+                "Media collection".into()
+            };
+            let output = MediaCollectionOutput {
+                original_name: name.clone(),
+                name: name.clone(),
+                bytes,
+                device: meta.dev(),
+                inode: meta.ino(),
+            };
+            job.transfer = Some(Transfer {
+                url: job.source.clone(),
+                name: name.clone(),
+                total: Some(bytes),
+                validator: None,
+                committed: bytes,
+                device: meta.dev(),
+                inode: meta.ino(),
+            });
+            job.publication = Some(Publication {
+                name: name.clone(),
+                length: bytes,
+            });
+            job.media_collection_output = Some(output.clone());
+            job.save(store)?;
+            return publish_media_collection(job, store, keep_both, &output);
+        }
+        let name = names
+            .into_iter()
+            .last()
+            .ok_or("yt-dlp did not report a completed file")?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -884,7 +1048,7 @@ fn download_media(
             url: job.source.clone(),
             name: name.clone(),
             total: Some(meta.len()),
-            etag: None,
+            validator: None,
             committed: meta.len(),
             device: meta.dev(),
             inode: meta.ino(),
@@ -905,6 +1069,59 @@ fn download_media(
     Ok(path)
 }
 
+fn publish_media_collection(
+    job: &mut Job,
+    store: &Path,
+    keep_both: bool,
+    output: &MediaCollectionOutput,
+) -> Result<PathBuf> {
+    let staging = job.media_directory();
+    let original_destination = job.directory.join(&output.name);
+    if original_destination
+        .symlink_metadata()
+        .is_ok_and(|meta| output.matches(&meta))
+    {
+        return Ok(original_destination);
+    }
+    if !staging
+        .symlink_metadata()
+        .is_ok_and(|meta| output.matches(&meta))
+    {
+        return Err("The downloaded media collection changed before it could be saved".into());
+    }
+    for number in 0.. {
+        let name = if number == 0 {
+            output.original_name.clone()
+        } else {
+            numbered_name(&output.original_name, number)
+        };
+        let destination = job.directory.join(&name);
+        job.media_collection_output
+            .as_mut()
+            .unwrap()
+            .name
+            .clone_from(&name);
+        job.publication.as_mut().unwrap().name = name;
+        job.save(store)?;
+        match move_exclusive(&staging, &destination) {
+            Ok(()) => {
+                File::open(&job.directory)?.sync_all()?;
+                if let Some(parent) = staging.parent() {
+                    File::open(parent)?.sync_all()?;
+                }
+                return Ok(destination);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !keep_both {
+                    return Err(Conflict(output.original_name.clone()).into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
+}
+
 fn run_attempts(
     job: &mut Job,
     store: &Path,
@@ -918,8 +1135,13 @@ fn run_attempts(
         match &result {
             Err(error) if error.is::<StreamPaused>() => controls.wait()?,
             Err(error)
-                if retries < 2
+                if retries < RETRY_DELAYS.len()
                     && (error.is::<NetworkInterrupted>()
+                        || error
+                            .downcast_ref::<crate::HttpStatus>()
+                            .is_some_and(|status| {
+                                matches!(status.0.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+                            })
                         || error
                             .downcast_ref::<crate::HttpStatus>()
                             .is_some_and(|status| {
@@ -932,8 +1154,16 @@ fn run_attempts(
                             })) =>
             {
                 retries += 1;
-                controls.wait()?;
-                std::thread::sleep(std::time::Duration::from_millis(250 * retries));
+                let delay = RETRY_DELAYS[retries - 1];
+                let seconds = delay.as_secs();
+                for remaining in (1..=seconds).rev() {
+                    let _ = controls.updates.send(Update::Retry(format!(
+                        "Reintentando en {remaining} s · {retries}/{}",
+                        RETRY_DELAYS.len()
+                    )));
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    controls.check_stream()?;
+                }
             }
             _ => return result,
         }
@@ -973,14 +1203,14 @@ fn download_attempt(
         .transfer
         .as_ref()
         .map_or(0, |transfer| transfer.committed);
-    let resumed =
-        match &job.transfer {
-            Some(transfer) => match (transfer.total, transfer.etag.as_deref()) {
-                (Some(total), Some(etag)) if bytes > 0 && bytes < total => match range_response(
+    let resumed = match &job.transfer {
+        Some(transfer) => match (transfer.total, transfer.validator.as_deref()) {
+            (Some(total), Some(validator)) if bytes > 0 && bytes < total => {
+                match range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
                     controls,
-                    etag,
+                    validator,
                     bytes,
                     total - 1,
                     total,
@@ -994,11 +1224,12 @@ fn download_attempt(
                         None
                     }
                     other => other?,
-                },
-                _ => None,
-            },
-            None => None,
-        };
+                }
+            }
+            _ => None,
+        },
+        None => None,
+    };
     let (response, mut file) = if let Some(response) = resumed {
         let file = existing.take().unwrap();
         check_destination(job, &job.transfer.as_ref().unwrap().name, keep_both)?;
@@ -1009,7 +1240,7 @@ fn download_attempt(
         let (resolved, mediafire_name) = if is_mediafire {
             crate::mediafire::resolve_file(&source, controls.cancelled, controls.proxy)?
         } else {
-            (source, None)
+            (source.clone(), None)
         };
         let response =
             request_with_retry(&resolved, headers, controls.cancelled, controls.proxy, None)?;
@@ -1029,6 +1260,12 @@ fn download_attempt(
                     .and_then(|value| value.to_str().ok()),
             )
         });
+        if is_torrent_response(&response, &name) {
+            return Err(Box::new(TorrentRedirect(response.url().to_string())));
+        }
+        if response_is_html(&response) && !allows_html_download(&source, Some(&name)) {
+            return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
+        }
         let _ = controls.updates.send(Update::Name(name.clone()));
         check_destination(job, &name, keep_both)?;
         let file = match existing {
@@ -1063,7 +1300,7 @@ fn download_attempt(
             url: response.url().to_string(),
             name,
             total: response.content_length(),
-            etag: strong_etag(&response),
+            validator: response_validator(&response),
             committed: 0,
             device: info.dev(),
             inode: info.ino(),
@@ -1089,6 +1326,21 @@ fn download_attempt(
     // Record only bytes from completed writes. Uncheckpointed bytes are discarded on recovery.
     job.checkpoint(store, &file, bytes)?;
     result?;
+    let source = Url::parse(&job.source)?;
+    let allows_html = allows_html_download(&source, Some(&transfer.name));
+    if !allows_html {
+        let mut sample = [0; 1024];
+        let mut input = File::open(job.partial())?;
+        let count = input.read(&mut sample)?;
+        let text = String::from_utf8_lossy(&sample[..count]);
+        let text = text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .to_ascii_lowercase();
+        if text.starts_with("<!doctype html") || text.starts_with("<html") {
+            return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
+        }
+    }
     job.publication = Some(Publication {
         name: transfer.name,
         length: bytes,
@@ -1118,7 +1370,7 @@ fn open_partial(path: &Path, transfer: &Transfer) -> io::Result<File> {
 }
 
 fn supports_parallel(response: &Response, transfer: &Transfer, bytes: u64) -> bool {
-    transfer.etag.is_some()
+    transfer.validator.is_some()
         && transfer
             .total
             .is_some_and(|total| total - bytes >= CHECKPOINT * 2)
@@ -1139,7 +1391,7 @@ fn parallel_stream(
     bytes: &mut u64,
 ) -> Result<()> {
     let total = transfer.total.unwrap();
-    let etag = transfer.etag.as_deref().unwrap();
+    let validator = transfer.validator.as_deref().unwrap();
     let url = Url::parse(&transfer.url)?;
     while *bytes < total {
         controls.wait()?;
@@ -1148,8 +1400,9 @@ fn parallel_stream(
             .saturating_add(CHECKPOINT * u64::from(job.connections()))
             .min(total);
         let read_chunk = |start: u64, end: u64| -> Result<Vec<u8>> {
-            let response = range_response(&url, headers, controls, etag, start, end - 1, total)?
-                .ok_or("Server did not return the requested segment")?;
+            let response =
+                range_response(&url, headers, controls, validator, start, end - 1, total)?
+                    .ok_or("Server did not return the requested segment")?;
             let mut data = Vec::with_capacity((end - start) as usize);
             let mut response = response.take(end - start + 1);
             let mut buffer = [0; 64 * 1024];
@@ -1191,14 +1444,14 @@ fn parallel_stream(
                     request_with_retry(&url, headers, controls.cancelled, controls.proxy, None)?;
                 if response.url() != &url
                     || response.status() != reqwest::StatusCode::OK
-                    || strong_etag(&response).as_deref() != Some(etag)
+                    || response_validator(&response).as_deref() != Some(validator)
                     || response.content_length() != Some(total)
                 {
                     return Err("The remote file changed while downloading".into());
                 }
                 response
             } else {
-                range_response(&url, headers, controls, etag, start, total - 1, total)?
+                range_response(&url, headers, controls, validator, start, total - 1, total)?
                     .ok_or("Server did not provide a safe matching range after a segment failed")?
             };
             return stream(job, store, headers, controls, response, file, bytes);
@@ -1309,14 +1562,14 @@ fn stream(
             }
             _ => {}
         }
-        if let (Some(total), Some(etag)) = (transfer.total, transfer.etag.as_deref()) {
+        if let (Some(total), Some(validator)) = (transfer.total, transfer.validator.as_deref()) {
             if *bytes > 0 && *bytes < total && recovery_attempts < 2 {
                 recovery_attempts += 1;
                 response = range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
                     controls,
-                    etag,
+                    validator,
                     *bytes,
                     total - 1,
                     total,
@@ -1346,18 +1599,28 @@ fn strong_etag(response: &Response) -> Option<String> {
     (!opaque.contains('"')).then(|| etag.to_owned())
 }
 
+fn response_validator(response: &Response) -> Option<String> {
+    strong_etag(response).or_else(|| {
+        response
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    })
+}
+
 fn range_response(
     url: &Url,
     headers: &HeaderMap,
     controls: &Controls<'_>,
-    etag: &str,
+    validator: &str,
     start: u64,
     end: u64,
     total: u64,
 ) -> Result<Option<Response>> {
     let mut headers = headers.clone();
     headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
-    headers.insert(IF_RANGE, HeaderValue::from_str(etag)?);
+    headers.insert(IF_RANGE, HeaderValue::from_str(validator)?);
     let response = match request_with_retry(url, &headers, controls.cancelled, controls.proxy, None)
     {
         Err(error)
@@ -1377,9 +1640,57 @@ fn range_response(
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             == Some(&expected_range)
-        && strong_etag(&response).as_deref() == Some(etag)
+        && response_validator(&response).as_deref() == Some(validator)
         && response.content_length() == Some(end - start + 1);
     Ok(valid.then_some(response))
+}
+
+fn allows_html_download(source: &Url, suggested_filename: Option<&str>) -> bool {
+    let extension_is_html = |value: &str| {
+        matches!(
+            Path::new(value)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("html" | "htm")
+        )
+    };
+    source
+        .path_segments()
+        .and_then(Iterator::last)
+        .is_some_and(extension_is_html)
+        || suggested_filename.is_some_and(extension_is_html)
+}
+
+fn response_is_html(response: &reqwest::blocking::Response) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "text/html" | "application/xhtml+xml"
+            )
+        })
+}
+
+fn is_torrent_response(response: &Response, filename: &str) -> bool {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| {
+            mime.trim().eq_ignore_ascii_case("application/x-bittorrent")
+                || mime.trim().eq_ignore_ascii_case("application/bittorrent")
+        })
+        || Path::new(filename)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
 }
 
 fn check_destination(job: &Job, name: &str, keep_both: bool) -> Result<()> {
@@ -1561,6 +1872,7 @@ mod removal_tests {
             inode: meta.ino(),
             length: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
+            directory: false,
         };
         fs::rename(&path, directory.join("original.txt")).unwrap();
         fs::write(&path, b"replaced").unwrap();
