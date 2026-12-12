@@ -138,14 +138,15 @@ directory unpacked. Register the connection from **Preferencias → Navegadores*
 or run `shelter-browser --install firefox`, `--install chromium` or
 `--install chrome` with the installed host executable. The extension adds
 **Download with Shelter** to the link context menu and can send the current
-tab from its toolbar button.
+tab from its toolbar button. It also hands off HTTP(S) downloads started in
+the browser to Shelter, preserving the referring page when the browser
+provides it. If Shelter cannot accept a download, the browser continues it.
 
-The browser connection passes only the URL the user selects. A signed download
-URL can be sent directly while it remains valid. For HTTP downloads that
-require a session, a browser-provided download URL plus explicit, same-origin
-request headers can be entered in Shelter. The extension keeps browsing
-cookies and session credentials in the browser. Downloads relying on
-cross-origin session credentials should be handled by the browser.
+The extension does not read or transmit browser cookies. A signed download URL
+can be sent directly while it remains valid. For downloads that require a
+browser session, the browser remains the fallback; Shelter can also use a
+browser-provided download URL with explicit request headers entered in the
+app.
 
 Native messaging references for [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 and [Chromium](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).

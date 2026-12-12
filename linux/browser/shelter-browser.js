@@ -18,6 +18,40 @@ browserAPI.contextMenus.onClicked.addListener((info, tab) => {
 
 browserAPI.action.onClicked.addListener((tab) => send(tab.url, tab));
 
+browserAPI.downloads.onCreated.addListener((download) => {
+  if (!download.url || !/^https?:/i.test(download.url)) return;
+  void handoffDownload(download);
+});
+
+async function handoffDownload(download) {
+  try {
+    await browserAPI.downloads.pause(download.id);
+  } catch {
+    // The download may already have completed or the browser may not support pausing it.
+  }
+
+  const headers = download.referrer ? `Referer: ${download.referrer}` : undefined;
+  try {
+    const reply = await browserAPI.runtime.sendNativeMessage(host, {
+      url: download.url,
+      ...(headers ? { headers } : {}),
+      request_id: crypto.randomUUID(),
+    });
+    if (reply.status === "ok") {
+      await browserAPI.downloads.cancel(download.id);
+      return;
+    }
+  } catch {
+    // Keep the browser's download as the fallback when Shelter is unavailable.
+  }
+
+  try {
+    await browserAPI.downloads.resume(download.id);
+  } catch {
+    // A completed or interrupted browser download cannot be resumed.
+  }
+}
+
 async function send(url, tab) {
   if (!url || !/^(https?:|magnet:)/i.test(url)) {
     await badge(tab, "!", "Choose a web link or magnet link");
