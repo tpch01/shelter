@@ -288,6 +288,11 @@ fn build_ui(app: &adw::Application) {
                             torrent_dialog::show(&queue, Some(text.trim()));
                             return;
                         }
+                        if url::Url::parse(text.trim()).is_ok_and(|url| media::is_known_host(&url)) {
+                            dialog.close();
+                            media_dialog::show(&queue, text.trim());
+                            return;
+                        }
                         match url::Url::parse(&text) {
                             Ok(url) if matches!(url.scheme(), "http" | "https") => {
                                 let buffer = headers.buffer();
@@ -1172,6 +1177,20 @@ mod tests {
         );
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(contents, b"hello");
+    }
+
+    #[test]
+    fn rejects_login_html_instead_of_publishing_it() {
+        let html = b"<html><body>Sign in</body></html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            html.len()
+        );
+        let mut bytes = response.into_bytes();
+        bytes.extend_from_slice(html);
+        let (result, contents) = run_download(Box::leak(bytes.into_boxed_slice()), None);
+        assert!(result.unwrap_err().contains("HTML"));
+        assert!(contents.is_empty());
     }
 
     #[test]

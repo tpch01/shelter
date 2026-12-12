@@ -33,6 +33,32 @@ pub struct Preview {
     pub formats: Vec<(Format, String)>,
 }
 
+pub fn is_known_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    [
+        "youtube.com",
+        "youtu.be",
+        "instagram.com",
+        "tiktok.com",
+        "twitter.com",
+        "x.com",
+        "facebook.com",
+        "fb.watch",
+        "pinterest.com",
+        "pin.it",
+        "vimeo.com",
+        "dailymotion.com",
+        "reddit.com",
+        "threads.net",
+        "soundcloud.com",
+        "twitch.tv",
+    ]
+    .iter()
+    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
 fn command(proxy: Option<&Url>) -> Command {
     let mut command = Command::new("yt-dlp");
     command.args([

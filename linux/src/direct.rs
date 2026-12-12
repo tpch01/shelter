@@ -1089,6 +1089,22 @@ fn download_attempt(
     // Record only bytes from completed writes. Uncheckpointed bytes are discarded on recovery.
     job.checkpoint(store, &file, bytes)?;
     result?;
+    let source = Url::parse(&job.source)?;
+    let allows_html = source.path().to_ascii_lowercase().ends_with(".html")
+        || source.path().to_ascii_lowercase().ends_with(".htm");
+    if !allows_html {
+        let mut sample = [0; 1024];
+        let mut input = File::open(job.partial())?;
+        let count = input.read(&mut sample)?;
+        let text = String::from_utf8_lossy(&sample[..count]);
+        let text = text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .to_ascii_lowercase();
+        if text.starts_with("<!doctype html") || text.starts_with("<html") {
+            return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
+        }
+    }
     job.publication = Some(Publication {
         name: transfer.name,
         length: bytes,
