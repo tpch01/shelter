@@ -142,11 +142,13 @@ tab from its toolbar button. It also hands off HTTP(S) downloads started in
 the browser to Shelter, preserving the referring page when the browser
 provides it. If Shelter cannot accept a download, the browser continues it.
 
-The extension does not read or transmit browser cookies. A signed download URL
-can be sent directly while it remains valid. For downloads that require a
-browser session, the browser remains the fallback; Shelter can also use a
-browser-provided download URL with explicit request headers entered in the
-app.
+For browser downloads, the extension passes the referring page and matching
+cookies to Shelter over the browser's local native-messaging connection so
+session-protected files can be fetched. Shelter keeps these request headers in
+memory for the active download; the extension does not store them. Installing
+the extension grants it access to HTTP(S) cookies so it can hand off downloads
+from signed-in sites. Downloads requiring unsupported browser-only session
+behavior should be kept in the browser.
 
 Native messaging references for [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 and [Chromium](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).
