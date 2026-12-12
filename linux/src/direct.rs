@@ -2,7 +2,7 @@ use crate::{download_name, media, request_with_retry, safe_filename, torrent, Up
 use reqwest::blocking::Response;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE,
-    RANGE,
+    LAST_MODIFIED, RANGE,
 };
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -168,7 +168,8 @@ struct Transfer {
     url: String,
     name: String,
     total: Option<u64>,
-    etag: Option<String>,
+    #[serde(default, alias = "etag")]
+    validator: Option<String>,
     committed: u64,
     device: u64,
     inode: u64,
@@ -884,7 +885,7 @@ fn download_media(
             url: job.source.clone(),
             name: name.clone(),
             total: Some(meta.len()),
-            etag: None,
+            validator: None,
             committed: meta.len(),
             device: meta.dev(),
             inode: meta.ino(),
@@ -973,14 +974,14 @@ fn download_attempt(
         .transfer
         .as_ref()
         .map_or(0, |transfer| transfer.committed);
-    let resumed =
-        match &job.transfer {
-            Some(transfer) => match (transfer.total, transfer.etag.as_deref()) {
-                (Some(total), Some(etag)) if bytes > 0 && bytes < total => match range_response(
+    let resumed = match &job.transfer {
+        Some(transfer) => match (transfer.total, transfer.validator.as_deref()) {
+            (Some(total), Some(validator)) if bytes > 0 && bytes < total => {
+                match range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
                     controls,
-                    etag,
+                    validator,
                     bytes,
                     total - 1,
                     total,
@@ -994,11 +995,12 @@ fn download_attempt(
                         None
                     }
                     other => other?,
-                },
-                _ => None,
-            },
-            None => None,
-        };
+                }
+            }
+            _ => None,
+        },
+        None => None,
+    };
     let (response, mut file) = if let Some(response) = resumed {
         let file = existing.take().unwrap();
         check_destination(job, &job.transfer.as_ref().unwrap().name, keep_both)?;
@@ -1066,7 +1068,7 @@ fn download_attempt(
             url: response.url().to_string(),
             name,
             total: response.content_length(),
-            etag: strong_etag(&response),
+            validator: response_validator(&response),
             committed: 0,
             device: info.dev(),
             inode: info.ino(),
@@ -1136,7 +1138,7 @@ fn open_partial(path: &Path, transfer: &Transfer) -> io::Result<File> {
 }
 
 fn supports_parallel(response: &Response, transfer: &Transfer, bytes: u64) -> bool {
-    transfer.etag.is_some()
+    transfer.validator.is_some()
         && transfer
             .total
             .is_some_and(|total| total - bytes >= CHECKPOINT * 2)
@@ -1157,7 +1159,7 @@ fn parallel_stream(
     bytes: &mut u64,
 ) -> Result<()> {
     let total = transfer.total.unwrap();
-    let etag = transfer.etag.as_deref().unwrap();
+    let validator = transfer.validator.as_deref().unwrap();
     let url = Url::parse(&transfer.url)?;
     while *bytes < total {
         controls.wait()?;
@@ -1166,8 +1168,9 @@ fn parallel_stream(
             .saturating_add(CHECKPOINT * u64::from(job.connections()))
             .min(total);
         let read_chunk = |start: u64, end: u64| -> Result<Vec<u8>> {
-            let response = range_response(&url, headers, controls, etag, start, end - 1, total)?
-                .ok_or("Server did not return the requested segment")?;
+            let response =
+                range_response(&url, headers, controls, validator, start, end - 1, total)?
+                    .ok_or("Server did not return the requested segment")?;
             let mut data = Vec::with_capacity((end - start) as usize);
             let mut response = response.take(end - start + 1);
             let mut buffer = [0; 64 * 1024];
@@ -1209,14 +1212,14 @@ fn parallel_stream(
                     request_with_retry(&url, headers, controls.cancelled, controls.proxy, None)?;
                 if response.url() != &url
                     || response.status() != reqwest::StatusCode::OK
-                    || strong_etag(&response).as_deref() != Some(etag)
+                    || response_validator(&response).as_deref() != Some(validator)
                     || response.content_length() != Some(total)
                 {
                     return Err("The remote file changed while downloading".into());
                 }
                 response
             } else {
-                range_response(&url, headers, controls, etag, start, total - 1, total)?
+                range_response(&url, headers, controls, validator, start, total - 1, total)?
                     .ok_or("Server did not provide a safe matching range after a segment failed")?
             };
             return stream(job, store, headers, controls, response, file, bytes);
@@ -1327,14 +1330,14 @@ fn stream(
             }
             _ => {}
         }
-        if let (Some(total), Some(etag)) = (transfer.total, transfer.etag.as_deref()) {
+        if let (Some(total), Some(validator)) = (transfer.total, transfer.validator.as_deref()) {
             if *bytes > 0 && *bytes < total && recovery_attempts < 2 {
                 recovery_attempts += 1;
                 response = range_response(
                     &Url::parse(&transfer.url)?,
                     headers,
                     controls,
-                    etag,
+                    validator,
                     *bytes,
                     total - 1,
                     total,
@@ -1364,18 +1367,28 @@ fn strong_etag(response: &Response) -> Option<String> {
     (!opaque.contains('"')).then(|| etag.to_owned())
 }
 
+fn response_validator(response: &Response) -> Option<String> {
+    strong_etag(response).or_else(|| {
+        response
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    })
+}
+
 fn range_response(
     url: &Url,
     headers: &HeaderMap,
     controls: &Controls<'_>,
-    etag: &str,
+    validator: &str,
     start: u64,
     end: u64,
     total: u64,
 ) -> Result<Option<Response>> {
     let mut headers = headers.clone();
     headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
-    headers.insert(IF_RANGE, HeaderValue::from_str(etag)?);
+    headers.insert(IF_RANGE, HeaderValue::from_str(validator)?);
     let response = match request_with_retry(url, &headers, controls.cancelled, controls.proxy, None)
     {
         Err(error)
@@ -1395,7 +1408,7 @@ fn range_response(
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             == Some(&expected_range)
-        && strong_etag(&response).as_deref() == Some(etag)
+        && response_validator(&response).as_deref() == Some(validator)
         && response.content_length() == Some(end - start + 1);
     Ok(valid.then_some(response))
 }
