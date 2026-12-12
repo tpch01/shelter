@@ -38,6 +38,7 @@ async function handoffDownload(download) {
   }
   const values = [];
   if (download.referrer) values.push(`Referer: ${download.referrer}`);
+  values.push(`User-Agent: ${navigator.userAgent}`);
   if (cookies.length) {
     values.push(`Cookie: ${cookies.map(({ name, value }) => `${name}=${value}`).join("; ")}`);
   }
