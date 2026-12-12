@@ -2463,7 +2463,7 @@ impl Queue {
     }
 
     pub fn save_desktop_settings(&self, settings: preferences::Settings) -> io::Result<()> {
-        settings.save(&self.desktop_path)?;
+        settings.save(&self.desktop_path, &self.desktop.borrow())?;
         settings.appearance.apply();
         *self.desktop.borrow_mut() = settings;
         self.update_inhibitor();
@@ -2558,7 +2558,7 @@ impl Queue {
         self.settings.get().media_format
     }
 
-    pub fn save_network(self: &Rc<Self>, settings: network::Settings) -> io::Result<()> {
+    pub fn save_network(self: &Rc<Self>, settings: network::Settings) -> io::Result<bool> {
         let old = self.network().ok();
         settings.save(&self.network_path)?;
         let route_changed = old.as_ref().is_some_and(|old| old.proxy != settings.proxy);
@@ -2580,11 +2580,12 @@ impl Queue {
             .cloned()
             .collect();
         *self.network.borrow_mut() = Ok(settings);
+        let paused = !active.is_empty();
         for entry in active {
             self.pause(&entry);
         }
         self.watch_torrents();
-        Ok(())
+        Ok(paused)
     }
 
     pub fn watch_torrents(self: &Rc<Self>) {
@@ -2637,6 +2638,7 @@ impl Queue {
             .transient_for(&parent)
             .modal(true)
             .title("Preferencias")
+            .default_width(800)
             .search_enabled(true)
             .build();
         preferences::add_general_page(&dialog, self);
@@ -2645,44 +2647,27 @@ impl Queue {
         page.set_icon_name(Some("folder-download-symbolic"));
         let group = adw::PreferencesGroup::builder().title("Cola").build();
         let settings = self.settings.get();
-        let limit = gtk::SpinButton::with_range(1.0, f64::from(MAX_LIMIT), 1.0);
+        let limit = adw::SpinRow::with_range(1.0, f64::from(MAX_LIMIT), 1.0);
+        limit.set_title("Máximo de descargas activas");
+        limit.set_numeric(true);
         limit.set_value(f64::from(settings.limit));
-        let limit_row = adw::ActionRow::builder()
-            .title("Máximo de descargas activas")
-            .build();
-        limit_row.add_suffix(&limit);
-        limit_row.set_activatable_widget(Some(&limit));
-        let auto = gtk::Switch::builder()
-            .active(settings.auto_start)
-            .valign(gtk::Align::Center)
-            .build();
-        let auto_row = adw::ActionRow::builder()
+        let auto = adw::SwitchRow::builder()
             .title("Iniciar automáticamente las nuevas descargas")
+            .active(settings.auto_start)
             .build();
-        auto_row.add_suffix(&auto);
-        auto_row.set_activatable_widget(Some(&auto));
-        let clear = gtk::Switch::builder()
-            .active(settings.auto_clear)
-            .valign(gtk::Align::Center)
-            .build();
-        let clear_row = adw::ActionRow::builder()
+        let clear = adw::SwitchRow::builder()
             .title("Quitar de la lista las descargas completadas")
             .subtitle("Se conservan los archivos descargados.")
+            .active(settings.auto_clear)
             .build();
-        clear_row.add_suffix(&clear);
-        clear_row.set_activatable_widget(Some(&clear));
-        group.add(&limit_row);
-        group.add(&auto_row);
-        let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
-        connections.set_valign(gtk::Align::Center);
+        let connections = adw::SpinRow::with_range(1.0, 8.0, 1.0);
+        connections.set_title("Conexiones por descarga directa");
+        connections.set_numeric(true);
+        connections.set_subtitle("Si el servidor permite validar la descarga por partes.");
         connections.set_value(f64::from(settings.connections));
-        let connections_row = adw::ActionRow::builder()
-            .title("Conexiones por descarga directa")
-            .subtitle("Se aplica a servidores que permiten validar las descargas por partes.")
-            .build();
-        connections_row.add_suffix(&connections);
-        connections_row.set_activatable_widget(Some(&connections));
-        group.add(&connections_row);
+        group.add(&limit);
+        group.add(&auto);
+        group.add(&connections);
         let media_format = adw::ComboRow::builder()
             .title("Formato multimedia predeterminado")
             .model(&gtk::StringList::new(&[
@@ -2700,7 +2685,7 @@ impl Queue {
         let history = adw::PreferencesGroup::builder()
             .title("Historial y etiquetas")
             .build();
-        history.add(&clear_row);
+        history.add(&clear);
         let tags = adw::ActionRow::builder()
             .title("Gestionar etiquetas…")
             .activatable(true)
@@ -2719,49 +2704,90 @@ impl Queue {
         crate::network_dialog::add_page(&dialog, self);
         preferences::add_browser_page(&dialog);
 
-        let queue = self.clone();
-        let changed = Rc::new(glib::clone!(
+        let queue = self;
+        limit.connect_value_notify(glib::clone!(
             #[weak]
-            limit,
+            dialog,
             #[weak]
-            auto,
-            #[weak]
-            clear,
-            #[weak]
-            connections,
-            #[weak]
-            media_format,
-            move || {
-                let updated = Settings {
-                    limit: limit.value_as_int() as u32,
-                    auto_start: auto.is_active(),
-                    auto_clear: clear.is_active(),
-                    connections: connections.value_as_int() as u8,
-                    media_format: media_format.selected(),
-                    ..queue.settings.get()
-                };
-                match updated.save(&queue.settings_path) {
-                    Ok(()) => {
-                        queue.settings.set(updated);
-                        queue.pump();
-                    }
-                    Err(error) => queue.error(
-                        "No se pudieron guardar las preferencias de descarga",
-                        &error,
-                    ),
-                }
+            queue,
+            move |row| {
+                let saved =
+                    queue.save_download_preference(&dialog, row.value() as u32, |settings| {
+                        &mut settings.limit
+                    });
+                row.set_value(f64::from(saved));
             }
         ));
-        let update = changed.clone();
-        limit.connect_value_changed(move |_| update());
-        let update = changed.clone();
-        auto.connect_active_notify(move |_| update());
-        let update = changed.clone();
-        clear.connect_active_notify(move |_| update());
-        let update = changed.clone();
-        connections.connect_value_changed(move |_| update());
-        media_format.connect_selected_notify(move |_| changed());
+        auto.connect_active_notify(glib::clone!(
+            #[weak]
+            dialog,
+            #[weak]
+            queue,
+            move |row| {
+                let saved = queue.save_download_preference(&dialog, row.is_active(), |settings| {
+                    &mut settings.auto_start
+                });
+                row.set_active(saved);
+            }
+        ));
+        clear.connect_active_notify(glib::clone!(
+            #[weak]
+            dialog,
+            #[weak]
+            queue,
+            move |row| {
+                let saved = queue.save_download_preference(&dialog, row.is_active(), |settings| {
+                    &mut settings.auto_clear
+                });
+                row.set_active(saved);
+            }
+        ));
+        connections.connect_value_notify(glib::clone!(
+            #[weak]
+            dialog,
+            #[weak]
+            queue,
+            move |row| {
+                let saved =
+                    queue.save_download_preference(&dialog, row.value() as u8, |settings| {
+                        &mut settings.connections
+                    });
+                row.set_value(f64::from(saved));
+            }
+        ));
+        media_format.connect_selected_notify(glib::clone!(
+            #[weak]
+            dialog,
+            #[weak]
+            queue,
+            move |row| {
+                let saved = queue.save_download_preference(&dialog, row.selected(), |settings| {
+                    &mut settings.media_format
+                });
+                row.set_selected(saved);
+            }
+        ));
         dialog.present();
+    }
+
+    fn save_download_preference<T: Copy + PartialEq>(
+        self: &Rc<Self>,
+        dialog: &adw::PreferencesWindow,
+        value: T,
+        field: impl Fn(&mut Settings) -> &mut T,
+    ) -> T {
+        let mut settings = self.settings.get();
+        let previous = *field(&mut settings);
+        if value != previous {
+            *field(&mut settings) = value;
+            if let Err(error) = settings.save(&self.settings_path) {
+                preferences::save_error(dialog, &error);
+                return previous;
+            }
+            self.settings.set(settings);
+            self.pump();
+        }
+        value
     }
 }
 

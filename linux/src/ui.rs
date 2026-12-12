@@ -221,7 +221,12 @@ impl Library {
             .build();
 
         let sidebar_header = adw::HeaderBar::builder()
-            .title_widget(&adw::WindowTitle::new("Shelter", ""))
+            .title_widget(
+                &gtk::Label::builder()
+                    .label("Shelter")
+                    .css_classes(["heading"])
+                    .build(),
+            )
             .show_end_title_buttons(false)
             .centering_policy(adw::CenteringPolicy::Loose)
             .css_classes(["flat"])
