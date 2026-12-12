@@ -25,8 +25,10 @@ async function send(url, tab) {
   }
 
   try {
+    const mediaFormat = isKnownMediaURL(url) ? "best" : undefined;
     const reply = await browserAPI.runtime.sendNativeMessage(host, {
       url,
+      ...(mediaFormat ? { media_format: mediaFormat } : {}),
       request_id: crypto.randomUUID(),
     });
     if (reply.status === "ok") {
@@ -37,6 +39,15 @@ async function send(url, tab) {
   } catch {
     await badge(tab, "!", "Register the Shelter browser connection");
   }
+}
+
+function isKnownMediaURL(value) {
+  const host = new URL(value).hostname.toLowerCase();
+  return [
+    "youtube.com", "youtu.be", "instagram.com", "tiktok.com", "twitter.com",
+    "x.com", "facebook.com", "fb.watch", "pinterest.com", "pin.it", "vimeo.com",
+    "dailymotion.com", "reddit.com", "threads.net", "soundcloud.com", "twitch.tv",
+  ].some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
 async function badge(tab, text, title) {

@@ -11,6 +11,8 @@ use url::Url;
 struct Link {
     url: String,
     request_id: String,
+    #[serde(default)]
+    media_format: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -67,6 +69,7 @@ fn forward() -> Result<Reply, String> {
         item: Add {
             source: source.into(),
             request_id: Some(message.request_id),
+            media_format: message.media_format,
             ..Default::default()
         },
     };
