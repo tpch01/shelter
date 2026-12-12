@@ -144,11 +144,13 @@ provides it. If Shelter cannot accept a download, the browser continues it.
 
 For browser downloads, the extension passes the referring page and matching
 cookies to Shelter over the browser's local native-messaging connection so
-session-protected files can be fetched. Shelter keeps these request headers in
-memory for the active download; the extension does not store them. Installing
-the extension grants it access to HTTP(S) cookies so it can hand off downloads
-from signed-in sites. Downloads requiring unsupported browser-only session
-behavior should be kept in the browser.
+session-protected files can be fetched. Shelter stores the headers beside the
+queue record with owner-only file permissions so interrupted downloads can be
+resumed after restarting the app; removing the queue entry removes those
+headers. They are not encrypted at rest. The extension itself does not store
+them. Installing it grants access to HTTP(S) cookies so it can hand off
+downloads from signed-in sites. Downloads requiring unsupported browser-only
+session behavior should be kept in the browser.
 
 Native messaging references for [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 and [Chromium](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).
