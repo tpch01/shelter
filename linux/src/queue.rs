@@ -609,6 +609,13 @@ impl Queue {
             let finish = match result {
                 Ok(path) => Finished::Completed(path),
                 Err(error) if direct::paused_error(error.as_ref()) => Finished::Paused,
+                Err(error) if error.is::<direct::TorrentRedirect>() => {
+                    let source = error
+                        .downcast::<direct::TorrentRedirect>()
+                        .expect("checked torrent redirect")
+                        .0;
+                    Finished::TorrentRedirect(source)
+                }
                 Err(error) => Finished::Failed(direct::Failure::new(
                     error.as_ref(),
                     cancelled.load(Ordering::Relaxed),
@@ -695,6 +702,12 @@ impl Queue {
         }
         match finish {
             Finished::Paused => self.display(entry, Status::Paused, "Paused"),
+            Finished::TorrentRedirect(source) => {
+                if self.remove_transfer(entry, false) {
+                    crate::torrent_dialog::show(self, Some(&source));
+                    self.pump();
+                }
+            }
             Finished::Failed(error) => {
                 let status = if error.is_cancelled() {
                     Status::Cancelled
@@ -2986,6 +2999,7 @@ enum RemoveAction {
 pub enum Finished {
     Completed(PathBuf),
     Paused,
+    TorrentRedirect(String),
     Failed(direct::Failure),
 }
 
