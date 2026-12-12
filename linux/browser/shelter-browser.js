@@ -30,7 +30,18 @@ async function handoffDownload(download) {
     // The download may already have completed or the browser may not support pausing it.
   }
 
-  const headers = download.referrer ? `Referer: ${download.referrer}` : undefined;
+  let cookies = [];
+  try {
+    cookies = await browserAPI.cookies.getAll({ url: download.url });
+  } catch {
+    // The browser may deny cookie access for this URL.
+  }
+  const values = [];
+  if (download.referrer) values.push(`Referer: ${download.referrer}`);
+  if (cookies.length) {
+    values.push(`Cookie: ${cookies.map(({ name, value }) => `${name}=${value}`).join("; ")}`);
+  }
+  const headers = values.length ? values.join("\n") : undefined;
   try {
     const reply = await browserAPI.runtime.sendNativeMessage(host, {
       url: download.url,
