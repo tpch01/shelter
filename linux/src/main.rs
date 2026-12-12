@@ -373,6 +373,7 @@ fn choose_download_folder(
 enum Update {
     Name(String),
     Progress(u64, Option<u64>),
+    Retry(String),
     Torrent(torrent::Activity),
     TorrentFiles(Vec<torrent::TorrentFile>),
     Finished(Box<direct::Job>, queue::Finished),

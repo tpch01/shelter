@@ -20,6 +20,13 @@ use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CHECKPOINT: u64 = 4 * 1024 * 1024;
+const RETRY_DELAYS: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(60),
+];
 
 #[derive(Debug)]
 pub struct TorrentRedirect(pub String);
@@ -930,8 +937,13 @@ fn run_attempts(
         match &result {
             Err(error) if error.is::<StreamPaused>() => controls.wait()?,
             Err(error)
-                if retries < 2
+                if retries < RETRY_DELAYS.len()
                     && (error.is::<NetworkInterrupted>()
+                        || error
+                            .downcast_ref::<crate::HttpStatus>()
+                            .is_some_and(|status| {
+                                matches!(status.0.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+                            })
                         || error
                             .downcast_ref::<crate::HttpStatus>()
                             .is_some_and(|status| {
@@ -944,8 +956,16 @@ fn run_attempts(
                             })) =>
             {
                 retries += 1;
-                controls.wait()?;
-                std::thread::sleep(std::time::Duration::from_millis(250 * retries));
+                let delay = RETRY_DELAYS[retries - 1];
+                let seconds = delay.as_secs();
+                for remaining in (1..=seconds).rev() {
+                    let _ = controls.updates.send(Update::Retry(format!(
+                        "Reintentando en {remaining} s · {retries}/{}",
+                        RETRY_DELAYS.len()
+                    )));
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    controls.check_stream()?;
+                }
             }
             _ => return result,
         }
