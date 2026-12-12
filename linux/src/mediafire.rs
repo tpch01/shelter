@@ -1,4 +1,4 @@
-use crate::{request_with_retry, safe_filename};
+use crate::{request_once, request_with_retry, safe_filename};
 use gtk::glib::{GString, Regex, RegexCompileFlags, RegexMatchFlags};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
@@ -47,7 +47,7 @@ pub fn resolve_file(
         .set_scheme("https")
         .map_err(|_| "Invalid MediaFire share URL")?;
     secure_url.set_fragment(None);
-    let html = document(&secure_url, cancelled, proxy)?;
+    let html = document(&secure_url, cancelled, proxy, false)?;
     let url = download_button(&html)?
         .ok_or("MediaFire did not expose a public download. Open the share link in your browser to check access.")?;
     let name = url
@@ -63,8 +63,12 @@ pub fn resolve_file(
     Ok((url, name))
 }
 
-fn document(url: &Url, cancelled: &AtomicBool, proxy: Option<&Url>) -> Result<String> {
-    let response = request_with_retry(url, &HeaderMap::new(), cancelled, proxy, None)?;
+fn document(url: &Url, cancelled: &AtomicBool, proxy: Option<&Url>, retry: bool) -> Result<String> {
+    let response = if retry {
+        request_with_retry(url, &HeaderMap::new(), cancelled, proxy, None)?
+    } else {
+        request_once(url, &HeaderMap::new(), cancelled, proxy, None)?
+    };
     // File landing pages and folder results are metadata, not download payloads.
     const MAX_METADATA: u64 = 8 * 1024 * 1024;
     let mut text = String::new();
@@ -181,7 +185,8 @@ pub fn list_folder(
             .append_pair("content_type", kind)
             .append_pair("chunk", &chunk.to_string())
             .append_pair("response_format", "json");
-        let response: FolderResult = serde_json::from_str(&document(&url, cancelled, proxy)?)?;
+        let response: FolderResult =
+            serde_json::from_str(&document(&url, cancelled, proxy, true)?)?;
         response
             .response
             .folder_content
@@ -241,6 +246,23 @@ fn enumerate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_metadata_failure_is_returned_to_the_download_queue() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let url = Url::parse(&format!("http://{address}/file")).unwrap();
+        let error = document(&url, &AtomicBool::new(false), None, false).unwrap_err();
+        assert!(crate::direct::Failure::new(error.as_ref(), false).retryable);
+        server.join().unwrap();
+    }
 
     #[test]
     fn reads_the_public_button_and_ignores_other_links() {

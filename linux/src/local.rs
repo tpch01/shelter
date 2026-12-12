@@ -88,6 +88,14 @@ pub enum Request {
     PreviewTorrent {
         source: String,
     },
+    PreviewMedia {
+        source: String,
+    },
+    ImportLinks {
+        text: String,
+        destination: Option<PathBuf>,
+        paused: Option<bool>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

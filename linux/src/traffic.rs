@@ -32,10 +32,33 @@ impl Mode {
             Self::Custom => u64::from(custom_kib.max(1)) * 1024,
         }
     }
+
+    pub fn download_cap(self) -> u64 {
+        match self {
+            Self::Balanced => 5 * 1024 * 1024,
+            Self::Quiet => 1024 * 1024,
+            _ => 0,
+        }
+    }
+
+    pub fn upload_limits(self, custom_kib: u32) -> (u64, u64) {
+        let custom = u64::from(custom_kib) * 1024;
+        let (total, per_transfer) = match self {
+            Self::Balanced => (5 * 1024 * 1024, 1024 * 1024),
+            Self::Quiet => (512 * 1024, 256 * 1024),
+            _ => (custom, 0),
+        };
+        if custom > 0 {
+            (total.min(custom), per_transfer)
+        } else {
+            (total, per_transfer)
+        }
+    }
 }
 
 struct Budget {
     rate: u64,
+    transfer_cap: u64,
     direct: usize,
     external: usize,
     available: f64,
@@ -85,6 +108,7 @@ impl Meter {
             received: AtomicU64::new(0),
             budget: Mutex::new(Budget {
                 rate,
+                transfer_cap: 0,
                 direct: 0,
                 external: 0,
                 available: 0.0,
@@ -95,8 +119,16 @@ impl Meter {
     }
 
     pub fn set_rate(&self, rate: u64) {
+        self.set_limits(rate, 0);
+    }
+
+    pub fn set_limits(&self, rate: u64, transfer_cap: u64) {
         let mut budget = self.budget.lock().unwrap();
+        if (budget.rate, budget.transfer_cap) == (rate, transfer_cap) {
+            return;
+        }
         budget.rate = rate;
+        budget.transfer_cap = transfer_cap;
         budget.available = 0.0;
         budget.updated = Instant::now();
         self.wake.notify_all();
@@ -120,7 +152,17 @@ impl Meter {
     }
 
     pub fn external_rate(&self) -> u64 {
-        self.budget.lock().unwrap().share()
+        let budget = self.budget.lock().unwrap();
+        let share = budget.share();
+        match (share, budget.transfer_cap) {
+            (0, cap) => cap,
+            (share, 0) => share,
+            (share, cap) => share.min(cap),
+        }
+    }
+
+    pub fn transfer_cap(&self) -> u64 {
+        self.budget.lock().unwrap().transfer_cap
     }
 
     pub fn observe_download(&self, bytes: u64) {
@@ -154,6 +196,18 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_cap_engines_even_when_they_have_the_budget_to_themselves() {
+        let meter = Meter::new(0);
+        let _http = meter.register(false);
+        let _media = meter.register(true);
+        meter.set_limits(Mode::Balanced.rate(0), Mode::Balanced.download_cap());
+        assert_eq!(meter.external_rate(), 5 * 1024 * 1024);
+        let (total, cap) = Mode::Quiet.upload_limits(128);
+        meter.set_limits(total, cap);
+        assert_eq!(meter.external_rate(), 64 * 1024);
+    }
 
     #[test]
     fn capped_transfer_observes_the_shared_byte_budget() {

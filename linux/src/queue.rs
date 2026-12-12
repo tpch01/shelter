@@ -61,7 +61,7 @@ impl Settings {
             Ok(data) => {
                 let mut settings: Self = serde_json::from_slice(&data).map_err(io::Error::other)?;
                 settings.limit = settings.limit.clamp(1, MAX_LIMIT);
-                settings.connections = settings.connections.clamp(1, 8);
+                settings.connections = settings.connections.clamp(1, direct::MAX_CONNECTIONS);
                 settings.media_format = settings.media_format.min(2);
                 Ok(settings)
             }
@@ -131,15 +131,24 @@ fn status_for(job: &direct::Job, headers_available: bool) -> Status {
     }
 }
 
-fn next_waiting(statuses: &[Status], limit: u32) -> Option<usize> {
-    let running = statuses.iter().filter(|status| status.holds_slot()).count();
+fn next_waiting(statuses: &[(Status, bool)], limit: u32) -> Option<usize> {
+    let running = statuses
+        .iter()
+        .filter(|(status, _)| status.holds_slot())
+        .count();
     (running < limit as usize)
         .then(|| {
             statuses
                 .iter()
-                .position(|status| *status == Status::Waiting)
+                .position(|(status, retry_pending)| *status == Status::Waiting && !retry_pending)
         })
         .flatten()
+}
+
+const RETRY_DELAYS: [u64; 5] = [2, 5, 15, 30, 60];
+
+fn retry_delay(attempts: usize) -> Option<Duration> {
+    RETRY_DELAYS.get(attempts).copied().map(Duration::from_secs)
 }
 
 struct Worker {
@@ -163,6 +172,9 @@ struct Entry {
     status: Cell<Status>,
     worker: RefCell<Option<Worker>>,
     pending_removal: Cell<Option<bool>>,
+    retry_attempts: Cell<usize>,
+    retry_generation: Cell<u64>,
+    retry_pending: Cell<bool>,
 }
 
 impl Entry {
@@ -286,9 +298,17 @@ impl Queue {
             eprintln!("Could not load Shelter queue preferences: {error}");
             Settings::default()
         });
-        let torrent_upload_rate = network
+        let torrent_upload_kib = network
             .as_ref()
-            .map_or(0, |settings| u64::from(settings.torrent_upload_kib) * 1024);
+            .map_or(0, |settings| settings.torrent_upload_kib);
+        let traffic = Arc::new(traffic::Meter::new(0));
+        traffic.set_limits(
+            settings.traffic_mode.rate(settings.custom_traffic_kib),
+            settings.traffic_mode.download_cap(),
+        );
+        let torrent_uploads = Arc::new(traffic::Meter::new(0));
+        let (rate, cap) = settings.traffic_mode.upload_limits(torrent_upload_kib);
+        torrent_uploads.set_limits(rate, cap);
         Rc::new(Self {
             list: library.list.downgrade(),
             stack: library.stack.downgrade(),
@@ -311,10 +331,8 @@ impl Queue {
             network: RefCell::new(network),
             torrent_watch: RefCell::default(),
             closing: Cell::new(false),
-            traffic: Arc::new(traffic::Meter::new(
-                settings.traffic_mode.rate(settings.custom_traffic_kib),
-            )),
-            torrent_uploads: Arc::new(traffic::Meter::new(torrent_upload_rate)),
+            traffic,
+            torrent_uploads,
             entries: RefCell::default(),
             history: RefCell::default(),
             tag_book: RefCell::default(),
@@ -378,22 +396,7 @@ impl Queue {
                     self.error("Could not finish saving download history", &error);
                 }
             } else {
-                let headers_path = store.join(format!("{}.headers", job.id()));
-                let headers = if job.needs_headers {
-                    match crate::request_headers::load(&headers_path) {
-                        Ok(headers) if headers.as_ref().is_some_and(|value| !value.is_empty()) => {
-                            headers
-                        }
-                        Ok(_) => None,
-                        Err(error) => {
-                            self.error("Could not restore private request headers", &error);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                self.insert(job, headers);
+                self.insert(job, None);
             }
         }
         self.pump();
@@ -415,25 +418,13 @@ impl Queue {
         headers: Option<HeaderMap>,
         start_paused: bool,
     ) -> io::Result<String> {
-        let headers = headers.filter(|headers| !headers.is_empty());
-        if headers.is_some() {
-            job.needs_headers = true;
-        }
         job.set_temporary_folder(&self.desktop.borrow().temporary)?;
         job.queue_state = if start_paused || (job.needs_headers && headers.is_none()) {
             direct::QueueState::Paused
         } else {
             direct::QueueState::Waiting
         };
-        let store = direct::store_path();
-        job.save(&store)?;
-        if let Some(headers) = &headers {
-            let path = store.join(format!("{}.headers", job.id()));
-            if let Err(error) = crate::request_headers::save(&path, headers) {
-                let _ = job.remove(&store, false);
-                return Err(error);
-            }
-        }
+        job.save(&direct::store_path())?;
         let id = job.id().to_owned();
         self.insert(job, headers);
         self.pump();
@@ -504,6 +495,9 @@ impl Queue {
             status: Cell::new(status),
             worker: RefCell::default(),
             pending_removal: Cell::new(None),
+            retry_attempts: Cell::new(0),
+            retry_generation: Cell::new(0),
+            retry_pending: Cell::new(false),
         });
         entry.display(status, &message);
         self.attach_context_menu(&entry.row);
@@ -543,7 +537,7 @@ impl Queue {
             let entries = self.entries.borrow();
             let states = entries
                 .iter()
-                .map(|entry| entry.status.get())
+                .map(|entry| (entry.status.get(), entry.retry_pending.get()))
                 .collect::<Vec<_>>();
             let Some(index) = next_waiting(&states, self.settings.get().limit) else {
                 return;
@@ -617,12 +611,14 @@ impl Queue {
         let traffic = self.traffic.clone();
         std::thread::spawn(move || {
             let _transfer = traffic.register(job.uses_external_engine());
+            let transfer_traffic = traffic::Meter::new(0);
             let controls = direct::Controls {
                 updates: &sender,
                 cancelled: &cancelled,
                 paused: &paused,
                 yield_when_paused: true,
                 traffic: Some(&traffic),
+                transfer_traffic: Some(&transfer_traffic),
                 torrent: Some((&torrent_policy, &reannounce)),
                 proxy: proxy.as_ref(),
             };
@@ -636,13 +632,6 @@ impl Queue {
             let finish = match result {
                 Ok(path) => Finished::Completed(path),
                 Err(error) if direct::paused_error(error.as_ref()) => Finished::Paused,
-                Err(error) if error.is::<direct::TorrentRedirect>() => {
-                    let source = error
-                        .downcast::<direct::TorrentRedirect>()
-                        .expect("checked torrent redirect")
-                        .0;
-                    Finished::TorrentRedirect(source)
-                }
                 Err(error) => Finished::Failed(direct::Failure::new(
                     error.as_ref(),
                     cancelled.load(Ordering::Relaxed),
@@ -661,10 +650,6 @@ impl Queue {
             loop {
                 match receiver.try_recv() {
                     Ok(Update::Name(name)) => entry.row.set_title(&name),
-                    Ok(Update::Retry(message)) if entry.status.get() == Status::Active => {
-                        entry.row.set_subtitle(&message);
-                    }
-                    Ok(Update::Retry(_)) => {}
                     Ok(Update::Progress(bytes, total)) if entry.status.get() == Status::Active => {
                         let base = initial_bytes.get_or_insert(bytes);
                         if bytes < *base {
@@ -733,13 +718,61 @@ impl Queue {
         }
         match finish {
             Finished::Paused => self.display(entry, Status::Paused, "Paused"),
-            Finished::TorrentRedirect(source) => {
-                if self.remove_transfer(entry, false) {
-                    crate::torrent_dialog::show(self, Some(&source));
-                    self.pump();
-                }
-            }
             Finished::Failed(error) => {
+                if entry.status.get() == Status::Pausing {
+                    let mut job = entry.job.borrow().clone();
+                    job.failure = None;
+                    job.queue_state = direct::QueueState::Paused;
+                    if self.save_job(entry, job) {
+                        self.display(entry, Status::Paused, "Paused");
+                        self.pump();
+                        return;
+                    }
+                }
+                let direct = {
+                    let job = entry.job.borrow();
+                    !job.is_torrent() && !job.uses_external_engine()
+                };
+                if direct && error.retryable {
+                    if let Some(delay) = retry_delay(entry.retry_attempts.get()) {
+                        let mut job = entry.job.borrow().clone();
+                        job.failure = None;
+                        job.queue_state = direct::QueueState::Waiting;
+                        if self.save_job(entry, job) {
+                            entry.retry_attempts.set(entry.retry_attempts.get() + 1);
+                            let generation = entry.retry_generation.get().wrapping_add(1);
+                            entry.retry_generation.set(generation);
+                            entry.retry_pending.set(true);
+                            self.display(
+                                entry,
+                                Status::Waiting,
+                                &format!(
+                                    "Retrying in {} seconds ({} of {})",
+                                    delay.as_secs(),
+                                    entry.retry_attempts.get(),
+                                    RETRY_DELAYS.len()
+                                ),
+                            );
+                            let weak_queue = Rc::downgrade(self);
+                            let weak_entry = Rc::downgrade(entry);
+                            glib::timeout_add_local_once(delay, move || {
+                                if let (Some(queue), Some(entry)) =
+                                    (weak_queue.upgrade(), weak_entry.upgrade())
+                                {
+                                    if entry.retry_pending.get()
+                                        && entry.retry_generation.get() == generation
+                                        && entry.status.get() == Status::Waiting
+                                    {
+                                        entry.retry_pending.set(false);
+                                        queue.pump();
+                                    }
+                                }
+                            });
+                            self.pump();
+                            return;
+                        }
+                    }
+                }
                 let status = if error.is_cancelled() {
                     Status::Cancelled
                 } else {
@@ -1572,6 +1605,36 @@ impl Queue {
             Box::new(|queue, row| queue.edit_tags(vec![row.clone()])),
         );
         if self.find_transfer(row).is_some_and(|entry| {
+            entry
+                .job
+                .borrow()
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.requires_browser)
+        }) {
+            add(
+                &general,
+                "Abrir origen en el navegador",
+                Box::new(|queue, row| {
+                    if let Some(entry) = queue.find_transfer(row) {
+                        let job = entry.job.borrow();
+                        if let Err(error) = gio::AppInfo::launch_default_for_uri(
+                            job.source(),
+                            gio::AppLaunchContext::NONE,
+                        ) {
+                            if let Some(parent) = queue.parent() {
+                                report_error(
+                                    &parent,
+                                    "No se pudo abrir el navegador",
+                                    &error.to_string(),
+                                );
+                            }
+                        }
+                    }
+                }),
+            );
+        }
+        if self.find_transfer(row).is_some_and(|entry| {
             entry.job.borrow().is_torrent() && entry.status.get() == Status::Active
         }) {
             add(
@@ -1942,12 +2005,17 @@ impl Queue {
                 let mut job = entry.job.borrow().clone();
                 job.queue_state = direct::QueueState::Paused;
                 if self.save_job(entry, job) {
+                    entry.retry_pending.set(false);
+                    entry
+                        .retry_generation
+                        .set(entry.retry_generation.get().wrapping_add(1));
                     self.display(entry, Status::Paused, "Paused");
                 }
             }
             Status::Active => {
                 if let Some(worker) = entry.worker.borrow().as_ref() {
                     *worker.paused.0.lock().unwrap() = true;
+                    worker.paused.1.notify_one();
                     self.display(entry, Status::Pausing, "Pausing…");
                 }
             }
@@ -1962,6 +2030,10 @@ impl Queue {
                 let failure = direct::Failure::cancelled();
                 job.failure = Some(failure.clone());
                 if self.save_job(entry, job) {
+                    entry.retry_pending.set(false);
+                    entry
+                        .retry_generation
+                        .set(entry.retry_generation.get().wrapping_add(1));
                     self.display(entry, Status::Cancelled, &failure.status());
                 }
             }
@@ -2087,14 +2159,12 @@ impl Queue {
         let mut job = entry.job.borrow().clone();
         job.failure = None;
         job.queue_state = direct::QueueState::Waiting;
-        if let Some(headers) = headers.as_ref() {
-            let path = direct::store_path().join(format!("{}.headers", job.id()));
-            if let Err(error) = crate::request_headers::save(&path, headers) {
-                self.error("Could not save private request headers", &error);
-                return;
-            }
-        }
         if self.save_job(entry, job) {
+            entry.retry_attempts.set(0);
+            entry.retry_pending.set(false);
+            entry
+                .retry_generation
+                .set(entry.retry_generation.get().wrapping_add(1));
             if let Some(headers) = headers {
                 *entry.headers.borrow_mut() = Some(headers);
             }
@@ -2415,12 +2485,23 @@ impl Queue {
         match settings.save(&self.settings_path) {
             Ok(()) => {
                 self.settings.set(settings);
-                self.traffic
-                    .set_rate(mode.rate(settings.custom_traffic_kib));
+                self.apply_traffic_limits();
                 self.refresh_traffic_label(menu);
             }
             Err(error) => self.error("No se pudo guardar el modo de tráfico", &error),
         }
+    }
+
+    fn apply_traffic_limits(&self) {
+        let settings = self.settings.get();
+        let mode = settings.traffic_mode;
+        self.traffic
+            .set_limits(mode.rate(settings.custom_traffic_kib), mode.download_cap());
+        let upload_kib = self
+            .network()
+            .map_or(0, |settings| settings.torrent_upload_kib);
+        let (rate, cap) = mode.upload_limits(upload_kib);
+        self.torrent_uploads.set_limits(rate, cap);
     }
 
     fn refresh_traffic_label(&self, menu: &gtk::MenuButton) {
@@ -2760,7 +2841,6 @@ impl Queue {
             old.torrent_interface != settings.torrent_interface
                 || old.torrent_vpn != settings.torrent_vpn
                 || old.torrent_uploads != settings.torrent_uploads
-                || old.torrent_upload_kib != settings.torrent_upload_kib
                 || old.torrent_port != settings.torrent_port
                 || old.blocklist != settings.blocklist
         });
@@ -2774,9 +2854,8 @@ impl Queue {
             })
             .cloned()
             .collect();
-        self.torrent_uploads
-            .set_rate(u64::from(settings.torrent_upload_kib) * 1024);
         *self.network.borrow_mut() = Ok(settings);
+        self.apply_traffic_limits();
         let paused = !active.is_empty();
         for entry in active {
             self.pause(&entry);
@@ -2857,7 +2936,7 @@ impl Queue {
             .subtitle("Se conservan los archivos descargados.")
             .active(settings.auto_clear)
             .build();
-        let connections = adw::SpinRow::with_range(1.0, 8.0, 1.0);
+        let connections = adw::SpinRow::with_range(1.0, f64::from(direct::MAX_CONNECTIONS), 1.0);
         connections.set_title("Conexiones por descarga directa");
         connections.set_numeric(true);
         connections.set_subtitle("Si el servidor permite validar la descarga por partes.");
@@ -3037,7 +3116,6 @@ enum RemoveAction {
 pub enum Finished {
     Completed(PathBuf),
     Paused,
-    TorrentRedirect(String),
     Failed(direct::Failure),
 }
 
@@ -3136,6 +3214,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restores_sixteen_connection_preference() {
+        let directory =
+            std::env::temp_dir().join(format!("shelter-settings-{}", glib::uuid_string_random()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("queue.json");
+        let settings = Settings {
+            connections: 16,
+            ..Settings::default()
+        };
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().connections, 16);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn pausing_an_attempt_persists_a_pause_without_a_failed_result() {
         let directory =
             std::env::temp_dir().join(format!("shelter-queue-{}", glib::uuid_string_random()));
@@ -3150,6 +3243,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: true,
             traffic: None,
+            transfer_traffic: None,
             torrent: None,
             proxy: None,
         };
@@ -3169,21 +3263,64 @@ mod tests {
     #[test]
     fn queue_uses_the_first_waiting_transfer_and_keeps_stopping_workers_in_the_limit() {
         assert_eq!(
-            next_waiting(&[Status::Active, Status::Waiting, Status::Waiting], 1),
+            next_waiting(
+                &[
+                    (Status::Active, false),
+                    (Status::Waiting, false),
+                    (Status::Waiting, false)
+                ],
+                1
+            ),
             None
         );
-        assert_eq!(next_waiting(&[Status::Pausing, Status::Waiting], 1), None);
         assert_eq!(
-            next_waiting(&[Status::Cancelling, Status::Waiting], 1),
+            next_waiting(&[(Status::Pausing, false), (Status::Waiting, false)], 1),
             None
         );
         assert_eq!(
-            next_waiting(&[Status::Paused, Status::Waiting, Status::Waiting], 1),
+            next_waiting(&[(Status::Cancelling, false), (Status::Waiting, false)], 1),
+            None
+        );
+        assert_eq!(
+            next_waiting(
+                &[
+                    (Status::Paused, false),
+                    (Status::Waiting, false),
+                    (Status::Waiting, false)
+                ],
+                1
+            ),
             Some(1)
         );
         assert_eq!(
-            next_waiting(&[Status::Active, Status::Paused, Status::Waiting], 2),
+            next_waiting(
+                &[
+                    (Status::Active, false),
+                    (Status::Paused, false),
+                    (Status::Waiting, false)
+                ],
+                2
+            ),
             Some(2)
+        );
+        assert_eq!(
+            next_waiting(&[(Status::Waiting, true), (Status::Waiting, false)], 1),
+            Some(1)
+        );
+        assert_eq!(
+            next_waiting(&[(Status::Waiting, false), (Status::Waiting, false)], 1),
+            Some(0)
+        );
+        assert_eq!(
+            (0..6).map(retry_delay).collect::<Vec<_>>(),
+            vec![
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_secs(15)),
+                Some(Duration::from_secs(30)),
+                Some(Duration::from_secs(60)),
+                None
+            ]
         );
     }
 }

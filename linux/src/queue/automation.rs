@@ -19,6 +19,18 @@ struct Receipt {
     queued: bool,
 }
 
+impl Receipt {
+    fn replay(&self, signature: &str, present: bool) -> Result<(), String> {
+        if self.signature != signature {
+            return Err("Request ID already belongs to a different download request".into());
+        }
+        if self.queued || present {
+            return Ok(());
+        }
+        Err("outcome_unknown: This add request was interrupted. Inspect the list before creating another request.".into())
+    }
+}
+
 impl Queue {
     pub fn attach_automation(self: &Rc<Self>) {
         let (server, inbox) = match local::Server::start(local::endpoint()) {
@@ -57,7 +69,44 @@ impl Queue {
                 self.files_for_client(&id, select, pending.reply);
                 return;
             }
+            Request::PreviewMedia { source } => {
+                self.preview_media_for_client(source, pending.reply);
+                return;
+            }
+            Request::Add { item }
+                if item
+                    .media_format
+                    .as_deref()
+                    .is_some_and(|format| !matches!(format, "best" | "audio" | "mp3")) =>
+            {
+                self.add_media_for_client(item, pending.reply);
+                return;
+            }
             Request::Add { item } => self.add_for_client(item),
+            Request::ImportLinks {
+                text,
+                destination,
+                paused,
+            } => crate::import::parse_batch(&text).map(|(links, invalid)| {
+                let mut added = Vec::new();
+                let mut failed = Vec::new();
+                let destination = destination.unwrap_or_else(|| {
+                    self.desktop_settings()
+                        .destination(links.iter().all(crate::import::is_torrent))
+                });
+                for (index, source) in links.into_iter().enumerate() {
+                    match self.add_for_client(Add {
+                        source: source.into(),
+                        destination: Some(destination.clone()),
+                        paused,
+                        ..Add::default()
+                    }) {
+                        Ok(item) => added.push(item),
+                        Err(error) => failed.push(json!({"index": index + 1, "error": error})),
+                    }
+                }
+                json!({"added": added, "failed": failed, "invalid_lines": invalid})
+            }),
             Request::List => Ok(json!(self
                 .entries
                 .borrow()
@@ -96,7 +145,15 @@ impl Queue {
         let _ = pending.reply.send(Reply::from_result(result));
     }
 
-    pub fn add_for_client(self: &Rc<Self>, mut item: Add) -> Result<Value, String> {
+    pub fn add_for_client(self: &Rc<Self>, item: Add) -> Result<Value, String> {
+        self.add_for_client_resolved(item, None)
+    }
+
+    fn add_for_client_resolved(
+        self: &Rc<Self>,
+        mut item: Add,
+        selected_media: Option<media::Selection>,
+    ) -> Result<Value, String> {
         let source = Url::parse(item.source.trim()).map_err(|_| "Invalid download source")?;
         let id = if let Some(id) = item.request_id.take() {
             if !glib::uuid_string_is_valid(&id) {
@@ -118,12 +175,8 @@ impl Queue {
         match fs::read(&receipt) {
             Ok(bytes) => {
                 let receipt: Receipt = serde_json::from_slice(&bytes).map_err(display)?;
-                if receipt.signature != signature {
-                    return Err("Request ID already belongs to a different download request".into());
-                }
-                if receipt.queued || self.inspect(&id).is_ok() {
-                    return Ok(json!({"id": id, "reused": true}));
-                }
+                receipt.replay(&signature, self.inspect(&id).is_ok())?;
+                return Ok(json!({"id": id, "reused": true}));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if self.inspect(&id).is_ok() {
@@ -185,19 +238,21 @@ impl Queue {
                     Some("best") => media::Format::Best,
                     Some("audio") => media::Format::Audio,
                     Some("mp3") => media::Format::Mp3,
-                    Some(_) => return Err("Format must be best, audio or mp3".into()),
+                    Some(_) => selected_media
+                        .as_ref()
+                        .ok_or("Preview the media format before adding it")?
+                        .format
+                        .clone(),
                     None => match self.media_format() {
                         1 => media::Format::Audio,
                         2 => media::Format::Mp3,
                         _ => media::Format::Best,
                     },
                 };
-                let title = crate::download_name(&source, None);
-                job = job.with_media(media::Selection {
-                    title,
-                    format,
-                    collection: media::is_collection_url(&source),
-                });
+                let title = selected_media
+                    .map(|selection| selection.title)
+                    .unwrap_or_else(|| crate::download_name(&source, None));
+                job = job.with_media(media::Selection { title, format });
             }
             Kind::Torrent
                 if http || source.to_file_path().is_ok() || torrent::is_magnet(&source) =>
@@ -381,7 +436,7 @@ impl Queue {
             ("queue", Some(update)) => {
                 let settings: Settings = patch(self.settings.get(), update)?;
                 if !(1..=super::MAX_LIMIT).contains(&settings.limit)
-                    || !(1..=8).contains(&settings.connections)
+                    || !(1..=direct::MAX_CONNECTIONS).contains(&settings.connections)
                     || settings.media_format > 2
                     || settings.custom_traffic_kib == 0
                 {
@@ -389,8 +444,7 @@ impl Queue {
                 }
                 settings.save(&self.settings_path).map_err(display)?;
                 self.settings.set(settings);
-                self.traffic
-                    .set_rate(settings.traffic_mode.rate(settings.custom_traffic_kib));
+                self.apply_traffic_limits();
                 if let Some(selector) = self.traffic_selector.upgrade() {
                     self.refresh_traffic_label(&selector);
                 }
@@ -489,6 +543,140 @@ impl Queue {
             let _ = reply.send(Reply::from_result(result));
         });
     }
+
+    fn preview_media_for_client(&self, source: String, reply: std::sync::mpsc::SyncSender<Reply>) {
+        let options = Url::parse(&source).map_err(display).and_then(|source| {
+            let proxy = self
+                .network()
+                .and_then(|settings| settings.proxy_url())
+                .map_err(display)?;
+            Ok((source, proxy))
+        });
+        std::thread::spawn(move || {
+            let result = options.and_then(|(source, proxy)| {
+                let preview = media::preview(&source, &AtomicBool::new(false), proxy.as_ref())
+                    .map_err(display)?;
+                let formats = preview
+                    .formats
+                    .into_iter()
+                    .filter_map(|(format, label)| match format {
+                        media::Format::Video { id, add_audio } => {
+                            Some(json!({"id": id, "label": label, "add_audio": add_audio}))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"title": preview.title, "formats": formats}))
+            });
+            let _ = reply.send(Reply::from_result(result));
+        });
+    }
+
+    fn add_media_for_client(self: &Rc<Self>, item: Add, reply: std::sync::mpsc::SyncSender<Reply>) {
+        if let Some(request_id) = &item.request_id {
+            let replay = (|| -> Result<Option<Value>, String> {
+                if !glib::uuid_string_is_valid(request_id) {
+                    return Err("Request ID must be a UUID".into());
+                }
+                let id = request_id.to_ascii_lowercase();
+                let mut normalized = item.clone();
+                normalized.request_id = None;
+                normalized.source = Url::parse(normalized.source.trim())
+                    .map_err(display)?
+                    .to_string();
+                let bytes = serde_json::to_vec(&normalized).map_err(display)?;
+                let signature = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, &bytes)
+                    .expect("SHA-256 available")
+                    .to_string();
+                let path = glib::user_data_dir()
+                    .join("shelter")
+                    .join("requests")
+                    .join(format!("{id}.json"));
+                match fs::read(path) {
+                    Ok(bytes) => {
+                        let receipt: Receipt = serde_json::from_slice(&bytes).map_err(display)?;
+                        receipt.replay(&signature, self.inspect(&id).is_ok())?;
+                        Ok(Some(json!({"id": id, "reused": true})))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(display(error)),
+                }
+            })();
+            match replay {
+                Ok(Some(value)) => {
+                    let _ = reply.send(Reply::Success { result: value });
+                    return;
+                }
+                Err(error) => {
+                    let _ = reply.send(Reply::Failure { error });
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
+        let options = Url::parse(&item.source)
+            .map_err(display)
+            .and_then(|source| {
+                if !matches!(source.scheme(), "http" | "https") {
+                    return Err("Media source must be an HTTP URL".into());
+                }
+                let proxy = self
+                    .network()
+                    .and_then(|settings| settings.proxy_url())
+                    .map_err(display)?;
+                Ok((source, proxy))
+            });
+        let format_id = item.media_format.clone().expect("format ID");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = options.and_then(|(source, proxy)| {
+                let preview = media::preview(&source, &AtomicBool::new(false), proxy.as_ref())
+                    .map_err(display)?;
+                media_selection(preview, &format_id)
+            });
+            let _ = sender.send(result);
+        });
+        let queue = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    let result = result.and_then(|selection| {
+                        let queue = queue
+                            .upgrade()
+                            .ok_or_else(|| "Shelter is closing".to_string())?;
+                        if queue.closing.get() {
+                            return Err("Shelter is closing".into());
+                        }
+                        queue.add_for_client_resolved(item.clone(), Some(selection))
+                    });
+                    let _ = reply.send(Reply::from_result(result));
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = reply.send(Reply::Failure {
+                        error: "Media preview stopped unexpectedly".into(),
+                    });
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+}
+
+fn media_selection(preview: media::Preview, format_id: &str) -> Result<media::Selection, String> {
+    let format = preview
+        .formats
+        .into_iter()
+        .find_map(|(format, _)| match &format {
+            media::Format::Video { id, .. } if id == format_id => Some(format),
+            _ => None,
+        })
+        .ok_or_else(|| "The selected media format is no longer available".to_string())?;
+    Ok(media::Selection {
+        title: preview.title,
+        format,
+    })
 }
 
 pub(crate) fn looks_like_torrent(source: &Url) -> bool {
@@ -548,6 +736,14 @@ fn snapshot(entry: &Entry) -> Value {
         Status::Paused => "paused",
         Status::Cancelling => "cancelling",
         Status::Cancelled => "cancelled",
+        Status::Failed
+            if job
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.requires_browser) =>
+        {
+            "browser_session_required"
+        }
         Status::Failed => "failed",
     };
     let metrics = entry.metrics.get();
@@ -567,4 +763,55 @@ fn history_json(entry: &history::HistoryEntry) -> Value {
     };
     json!({"id": entry.id, "name": entry.name, "state": state, "bytes": entry.size,
         "file": entry.downloaded_path(), "source": entry.recipe.as_ref().map(direct::Recipe::source)})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_add_is_not_replayed_when_its_result_is_unknown() {
+        let pending = Receipt {
+            signature: "same".into(),
+            queued: false,
+        };
+        assert!(pending
+            .replay("same", false)
+            .unwrap_err()
+            .contains("outcome_unknown"));
+        assert!(pending.replay("same", true).is_ok());
+        assert!(pending.replay("different", true).is_err());
+        let completed = Receipt {
+            signature: "same".into(),
+            queued: true,
+        };
+        assert!(completed.replay("same", false).is_ok());
+    }
+
+    #[test]
+    fn selects_only_a_previewed_media_format_and_preserves_audio_policy() {
+        let preview = media::Preview {
+            title: "Example".into(),
+            formats: vec![(
+                media::Format::Video {
+                    id: "137".into(),
+                    add_audio: true,
+                },
+                "1080p".into(),
+            )],
+        };
+        let selected = media_selection(preview, "137").unwrap();
+        assert_eq!(
+            selected.format,
+            media::Format::Video {
+                id: "137".into(),
+                add_audio: true
+            }
+        );
+        let preview = media::Preview {
+            title: "Example".into(),
+            formats: vec![],
+        };
+        assert!(media_selection(preview, "not-found").is_err());
+    }
 }
