@@ -21,6 +21,17 @@ use url::Url;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CHECKPOINT: u64 = 4 * 1024 * 1024;
 
+#[derive(Debug)]
+pub struct TorrentRedirect(pub String);
+
+impl std::fmt::Display for TorrentRedirect {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The server returned a torrent file")
+    }
+}
+
+impl Error for TorrentRedirect {}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     id: String,
@@ -1031,6 +1042,9 @@ fn download_attempt(
                     .and_then(|value| value.to_str().ok()),
             )
         });
+        if is_torrent_response(&response, &name) {
+            return Err(Box::new(TorrentRedirect(response.url().to_string())));
+        }
         if response_is_html(&response) && !allows_html_download(&source, Some(&name)) {
             return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
         }
@@ -1443,6 +1457,21 @@ fn response_is_html(response: &reqwest::blocking::Response) -> bool {
                 "text/html" | "application/xhtml+xml"
             )
         })
+}
+
+fn is_torrent_response(response: &Response, filename: &str) -> bool {
+    matches!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim),
+        Some("application/x-bittorrent" | "application/bittorrent")
+    ) || Path::new(filename)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
 }
 
 fn check_destination(job: &Job, name: &str, keep_both: bool) -> Result<()> {
