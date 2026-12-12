@@ -1,17 +1,31 @@
-use crate::{network, queue::Queue};
+use crate::{network, preferences, queue::Queue};
 use adw::prelude::*;
 use gtk::glib;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
     let page = adw::PreferencesPage::builder()
-        .title("Red y torrents")
+        .title("Red")
         .icon_name("network-workgroup-symbolic")
         .build();
-    let general = adw::PreferencesGroup::builder().title("Red").build();
-    let network = queue.network();
-    let settings = network.as_ref().cloned().unwrap_or_default();
+    dialog.add(&page);
+    let settings = match queue.network() {
+        Ok(settings) => settings,
+        Err(error) => {
+            let group = adw::PreferencesGroup::builder()
+                .title("No se pudo leer la configuración de red")
+                .description(error.to_string())
+                .build();
+            page.add(&group);
+            return;
+        }
+    };
+    let general = adw::PreferencesGroup::builder()
+        .title("Red")
+        .description("Cambiar los ajustes de conexión pausa las descargas afectadas.")
+        .build();
     let proxy = entry(&general, "Proxy HTTP", &settings.proxy);
     let torrents = adw::PreferencesGroup::builder()
         .title("Torrents")
@@ -30,16 +44,11 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
         f64::from(settings.torrent_port),
         65_535.0,
     );
-    let upload = adw::ActionRow::builder()
+    let uploads = adw::SwitchRow::builder()
         .title("Permitir la subida en torrents")
-        .build();
-    let uploads = gtk::Switch::builder()
         .active(settings.torrent_uploads)
-        .valign(gtk::Align::Center)
         .build();
-    upload.add_suffix(&uploads);
-    upload.set_activatable_widget(Some(&uploads));
-    torrents.add(&upload);
+    torrents.add(&uploads);
     let upload_limit = spin(
         &torrents,
         "Límite de subida en KiB/s (0 = sin límite)",
@@ -61,58 +70,118 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
         gtk::FileChooserAction::SelectFolder,
     );
     let privacy = adw::PreferencesGroup::builder().title("Privacidad").build();
-    let source = adw::ActionRow::builder()
+    let keep_sources = adw::SwitchRow::builder()
         .title("Conservar los enlaces originales en el historial")
         .subtitle("Permite volver a descargar un elemento desde su entrada completada.")
-        .build();
-    let keep_sources = gtk::Switch::builder()
         .active(!settings.omit_history_sources)
-        .valign(gtk::Align::Center)
         .build();
-    source.add_suffix(&keep_sources);
-    source.set_activatable_widget(Some(&keep_sources));
-    privacy.add(&source);
-    let save_group = adw::PreferencesGroup::new();
-    let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
-    if let Err(error) = network {
-        feedback.set_text(&format!("No se pudo leer la configuración de red. {error}"));
-        feedback.add_css_class("error");
-    }
-    let save = gtk::Button::with_label("Aplicar");
-    save.add_css_class("suggested-action");
-    save.set_halign(gtk::Align::End);
-    save_group.add(&feedback);
-    save_group.add(&save);
+    privacy.add(&keep_sources);
     page.add(&general);
     page.add(&torrents);
     page.add(&privacy);
-    page.add(&save_group);
-    dialog.add(&page);
-    save.connect_clicked(glib::clone!(
-        #[weak] queue,
-        move |_| {
-            let settings = network::Settings {
-                proxy: proxy.text().trim().to_owned(),
-                torrent_interface: interface.text().trim().to_owned(),
-                torrent_uploads: uploads.is_active(),
-                torrent_upload_kib: upload_limit.value_as_int() as u32,
-                torrent_port: port.value_as_int() as u16,
-                blocklist: PathBuf::from(blocklist.text().trim()),
-                watch: PathBuf::from(watch.text().trim()),
-                omit_history_sources: !keep_sources.is_active(),
-            };
-            match queue.save_network(settings) {
-                Ok(()) => {
-                    feedback.remove_css_class("error");
-                    feedback.set_text("Preferencias guardadas. Reanuda las descargas afectadas para aplicar los cambios de red o de torrents.");
-                }
-                Err(error) => {
-                    feedback.set_text(&error.to_string());
-                    feedback.add_css_class("error");
-                }
-            }
+
+    type TextSetter = fn(&mut network::Settings, &str);
+    let texts: [(_, TextSetter); 4] = [
+        (proxy, |settings, text| settings.proxy = text.to_owned()),
+        (interface, |settings, text| {
+            settings.torrent_interface = text.to_owned()
+        }),
+        (blocklist, |settings, text| {
+            settings.blocklist = PathBuf::from(text)
+        }),
+        (watch, |settings, text| settings.watch = PathBuf::from(text)),
+    ];
+    for (row, set) in texts {
+        let queue = queue.clone();
+        preferences::save_text(&row, dialog, move |dialog, text| {
+            let mut settings = queue.network()?;
+            set(&mut settings, text);
+            save(dialog, &queue, settings)
+        });
+    }
+    port.connect_value_notify(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        queue,
+        move |row| {
+            let value = row.value() as u16;
+            let saved = save_value(&dialog, &queue, value, |settings| {
+                &mut settings.torrent_port
+            });
+            row.set_value(f64::from(saved));
         }
     ));
+    upload_limit.connect_value_notify(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        queue,
+        move |row| {
+            let value = row.value() as u32;
+            let saved = save_value(&dialog, &queue, value, |settings| {
+                &mut settings.torrent_upload_kib
+            });
+            row.set_value(f64::from(saved));
+        }
+    ));
+    uploads.connect_active_notify(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        queue,
+        move |row| {
+            let saved = save_value(&dialog, &queue, row.is_active(), |settings| {
+                &mut settings.torrent_uploads
+            });
+            row.set_active(saved);
+        }
+    ));
+    keep_sources.connect_active_notify(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        queue,
+        move |row| {
+            let omitted = save_value(&dialog, &queue, !row.is_active(), |settings| {
+                &mut settings.omit_history_sources
+            });
+            row.set_active(!omitted);
+        }
+    ));
+}
+
+fn save_value<T: Copy + PartialEq>(
+    dialog: &adw::PreferencesWindow,
+    queue: &Rc<Queue>,
+    value: T,
+    field: impl Fn(&mut network::Settings) -> &mut T,
+) -> T {
+    let mut settings = queue
+        .network()
+        .expect("network preferences are loaded before editing");
+    let previous = *field(&mut settings);
+    if value != previous {
+        *field(&mut settings) = value;
+        if let Err(error) = save(dialog, queue, settings) {
+            preferences::save_error(dialog, &error);
+            return previous;
+        }
+    }
+    value
+}
+
+fn save(
+    dialog: &adw::PreferencesWindow,
+    queue: &Rc<Queue>,
+    settings: network::Settings,
+) -> io::Result<()> {
+    if queue.save_network(settings)? {
+        dialog.add_toast(adw::Toast::new(
+            "Reanuda las descargas pausadas para usar los nuevos ajustes.",
+        ));
+    }
+    Ok(())
 }
 
 fn entry(group: &adw::PreferencesGroup, title: &str, value: &str) -> adw::EntryRow {
@@ -121,15 +190,13 @@ fn entry(group: &adw::PreferencesGroup, title: &str, value: &str) -> adw::EntryR
     row
 }
 
-fn spin(group: &adw::PreferencesGroup, title: &str, value: f64, max: f64) -> gtk::SpinButton {
-    let row = adw::ActionRow::builder().title(title).build();
-    let input = gtk::SpinButton::with_range(0.0, max, 1.0);
-    input.set_valign(gtk::Align::Center);
-    input.set_value(value);
-    row.add_suffix(&input);
-    row.set_activatable_widget(Some(&input));
+fn spin(group: &adw::PreferencesGroup, title: &str, value: f64, max: f64) -> adw::SpinRow {
+    let row = adw::SpinRow::with_range(0.0, max, 1.0);
+    row.set_title(title);
+    row.set_numeric(true);
+    row.set_value(value);
     group.add(&row);
-    input
+    row
 }
 
 pub(crate) fn browse(
@@ -141,7 +208,11 @@ pub(crate) fn browse(
 ) -> adw::EntryRow {
     let row = entry(group, title, &path.to_string_lossy());
     let button = gtk::Button::builder()
-        .icon_name("folder-open-symbolic")
+        .icon_name(if action == gtk::FileChooserAction::SelectFolder {
+            "folder-symbolic"
+        } else {
+            "document-open-symbolic"
+        })
         .tooltip_text(title)
         .valign(gtk::Align::Center)
         .build();
@@ -167,6 +238,7 @@ pub(crate) fn browse(
                     if response == gtk::ResponseType::Accept {
                         if let Some(path) = chooser.file().and_then(|file| file.path()) {
                             row.set_text(&path.to_string_lossy());
+                            row.emit_by_name::<()>("entry-activated", &[]);
                         }
                     }
                     chooser.destroy();

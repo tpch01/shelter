@@ -5,6 +5,7 @@ use adw::prelude::*;
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 pub use shelter::local::write_private;
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,10 +51,17 @@ impl Settings {
         }
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        for folder in [&self.downloads, &self.torrents, &self.temporary] {
-            if !folder.as_os_str().is_empty() && (!folder.is_absolute() || !folder.is_dir()) {
-                return Err(io::Error::other("Choose an existing local folder"));
+    pub fn save(&self, path: &Path, previous: &Self) -> io::Result<()> {
+        for (folder, old) in [
+            (&self.downloads, &previous.downloads),
+            (&self.torrents, &previous.torrents),
+            (&self.temporary, &previous.temporary),
+        ] {
+            if folder != old
+                && !folder.as_os_str().is_empty()
+                && (!folder.is_absolute() || !folder.is_dir())
+            {
+                return Err(io::Error::other("Elige una carpeta local existente."));
             }
         }
         write_private(path, &serde_json::to_vec(self).map_err(io::Error::other)?)
@@ -122,7 +130,7 @@ fn escape_exec(path: &str) -> String {
 pub fn add_general_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
     let page = adw::PreferencesPage::builder()
         .title("General")
-        .icon_name("preferences-system-symbolic")
+        .icon_name("emblem-system-symbolic")
         .build();
     let appearance = adw::PreferencesGroup::builder().title("Apariencia").build();
     let settings = queue.desktop_settings();
@@ -133,52 +141,98 @@ pub fn add_general_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
         .build();
     appearance.add(&theme);
     let behavior = adw::PreferencesGroup::builder().title("Escritorio").build();
-    let notifications = toggle(
+    desktop_switch(
+        dialog,
         &behavior,
+        queue,
         "Avisar al completar o fallar una descarga",
-        settings.notifications,
+        |settings| &mut settings.notifications,
     );
     #[cfg(target_os = "linux")]
-    let inhibit = toggle(
+    desktop_switch(
+        dialog,
         &behavior,
+        queue,
         "Evitar la suspensión durante las descargas",
-        settings.prevent_suspend,
+        |settings| &mut settings.prevent_suspend,
     );
     #[cfg(target_os = "linux")]
-    let login = toggle(
-        &behavior,
-        "Abrir Shelter al iniciar sesión",
-        launch_at_login(),
-    );
-    let (save, message) = apply_controls(&behavior, "Aplicar ajustes generales");
+    {
+        let login = adw::SwitchRow::builder()
+            .title("Abrir Shelter al iniciar sesión")
+            .active(launch_at_login())
+            .build();
+        behavior.add(&login);
+        login.connect_active_notify(glib::clone!(
+            #[weak]
+            dialog,
+            move |row| {
+                let previous = launch_at_login();
+                if row.is_active() != previous {
+                    if let Err(error) = set_launch_at_login(row.is_active()) {
+                        save_error(&dialog, &error);
+                        row.set_active(previous);
+                    }
+                }
+            }
+        ));
+    }
     page.add(&appearance);
     page.add(&behavior);
     dialog.add(&page);
-    save.connect_clicked(glib::clone!(
+
+    theme.connect_selected_notify(glib::clone!(
+        #[weak]
+        dialog,
         #[weak]
         queue,
-        move |_| {
-            let settings = Settings {
-                appearance: match theme.selected() {
-                    1 => Appearance::Light,
-                    2 => Appearance::Dark,
-                    _ => Appearance::System,
-                },
-                notifications: notifications.is_active(),
-                #[cfg(target_os = "linux")]
-                prevent_suspend: inhibit.is_active(),
-                ..queue.desktop_settings()
+        move |row| {
+            let mut settings = queue.desktop_settings();
+            let previous = settings.appearance as u32;
+            if row.selected() == previous {
+                return;
+            }
+            settings.appearance = match row.selected() {
+                1 => Appearance::Light,
+                2 => Appearance::Dark,
+                _ => Appearance::System,
             };
-            let result = queue.save_desktop_settings(settings);
-            #[cfg(target_os = "linux")]
-            let result = result.and_then(|()| {
-                if launch_at_login() == login.is_active() {
-                    Ok(())
-                } else {
-                    set_launch_at_login(login.is_active())
-                }
-            });
-            show_save_result(&message, result);
+            if let Err(error) = queue.save_desktop_settings(settings) {
+                save_error(&dialog, &error);
+                row.set_selected(previous);
+            }
+        }
+    ));
+}
+
+fn desktop_switch(
+    dialog: &adw::PreferencesWindow,
+    group: &adw::PreferencesGroup,
+    queue: &Rc<Queue>,
+    title: &str,
+    field: fn(&mut Settings) -> &mut bool,
+) {
+    let row = adw::SwitchRow::builder()
+        .title(title)
+        .active(*field(&mut queue.desktop_settings()))
+        .build();
+    group.add(&row);
+    row.connect_active_notify(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        queue,
+        move |row| {
+            let mut settings = queue.desktop_settings();
+            let previous = *field(&mut settings);
+            if row.is_active() == previous {
+                return;
+            }
+            *field(&mut settings) = row.is_active();
+            if let Err(error) = queue.save_desktop_settings(settings) {
+                save_error(&dialog, &error);
+                row.set_active(previous);
+            }
         }
     ));
 }
@@ -213,74 +267,87 @@ pub fn add_folders(
         &settings.temporary,
         gtk::FileChooserAction::SelectFolder,
     );
-    let (save, message) = apply_controls(&folders, "Aplicar carpetas");
+    type FolderField = fn(&mut Settings) -> &mut PathBuf;
+    let fields: [(_, FolderField); 3] = [
+        (downloads, |settings| &mut settings.downloads),
+        (torrents, |settings| &mut settings.torrents),
+        (temporary, |settings| &mut settings.temporary),
+    ];
+    for (row, field) in fields {
+        let queue = queue.clone();
+        save_text(&row, dialog, move |_, text| {
+            let mut settings = queue.desktop_settings();
+            *field(&mut settings) = PathBuf::from(text);
+            queue.save_desktop_settings(settings)
+        });
+    }
     page.add(&folders);
-    save.connect_clicked(glib::clone!(
+}
+
+pub(crate) fn save_text(
+    row: &adw::EntryRow,
+    dialog: &adw::PreferencesWindow,
+    save: impl Fn(&adw::PreferencesWindow, &str) -> io::Result<()> + 'static,
+) {
+    let saved = RefCell::new(row.text().trim().to_owned());
+    let commit = Rc::new(glib::clone!(
         #[weak]
-        queue,
-        move |_| {
-            let settings = Settings {
-                downloads: PathBuf::from(downloads.text().trim()),
-                torrents: PathBuf::from(torrents.text().trim()),
-                temporary: PathBuf::from(temporary.text().trim()),
-                ..queue.desktop_settings()
-            };
-            show_save_result(&message, queue.save_desktop_settings(settings));
+        dialog,
+        move |row: &adw::EntryRow| {
+            let text = row.text();
+            let text = text.trim();
+            if saved.borrow().as_str() == text {
+                return;
+            }
+            match save(&dialog, text) {
+                Ok(()) => {
+                    saved.replace(text.to_owned());
+                    row.remove_css_class("error");
+                    row.set_tooltip_text(None);
+                }
+                Err(error) => {
+                    row.add_css_class("error");
+                    row.set_tooltip_text(Some(&error.to_string()));
+                    save_error(&dialog, &error);
+                }
+            }
         }
     ));
-}
-
-fn apply_controls(group: &adw::PreferencesGroup, label: &str) -> (gtk::Button, gtk::Label) {
-    let message = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .build();
-    let save = gtk::Button::with_label(label);
-    save.add_css_class("suggested-action");
-    save.set_halign(gtk::Align::End);
-    group.add(&message);
-    group.add(&save);
-    (save, message)
-}
-
-fn show_save_result(label: &gtk::Label, result: io::Result<()>) {
-    match result {
-        Ok(()) => {
-            label.remove_css_class("error");
-            label.set_text("Preferencias guardadas.");
+    let commit_on_enter = commit.clone();
+    row.connect_entry_activated(move |row| commit_on_enter(row));
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(glib::clone!(
+        #[weak]
+        row,
+        move |_| {
+            if !row.has_css_class("error") {
+                commit(&row);
+            }
         }
-        Err(error) => {
-            label.add_css_class("error");
-            label.set_text(&error.to_string());
-        }
-    }
-    label.set_visible(true);
+    ));
+    row.add_controller(focus);
+    row.connect_changed(|row| {
+        row.remove_css_class("error");
+        row.set_tooltip_text(None);
+    });
 }
 
-fn toggle(group: &adw::PreferencesGroup, title: &str, active: bool) -> gtk::Switch {
-    let row = adw::ActionRow::builder().title(title).build();
-    let toggle = gtk::Switch::builder()
-        .active(active)
-        .valign(gtk::Align::Center)
-        .build();
-    row.add_suffix(&toggle);
-    row.set_activatable_widget(Some(&toggle));
-    group.add(&row);
-    toggle
+pub(crate) fn save_error(dialog: &adw::PreferencesWindow, error: &io::Error) {
+    dialog.add_toast(adw::Toast::new(&format!(
+        "No se pudo guardar el ajuste. {error}"
+    )));
 }
 
 pub fn add_browser_page(dialog: &adw::PreferencesWindow) {
     use shelter::browser::{Browser, PROGRAM};
     let page = adw::PreferencesPage::builder()
-        .title("Integraciones")
-        .icon_name("web-browser-symbolic")
+        .title("Navegadores")
+        .icon_name("application-x-executable-symbolic")
         .build();
     let group = adw::PreferencesGroup::builder()
         .title("Navegadores")
         .description("Carga la extensión Shelter Downloads en el navegador y registra su conexión.")
         .build();
-    let feedback = gtk::Label::builder().wrap(true).xalign(0.0).build();
     for browser in [Browser::Firefox, Browser::Chromium, Browser::Chrome] {
         let row = adw::ActionRow::builder().title(browser.label()).build();
         let register = gtk::Button::with_label("Registrar");
@@ -290,25 +357,18 @@ pub fn add_browser_page(dialog: &adw::PreferencesWindow) {
         group.add(&row);
         register.connect_clicked(glib::clone!(
             #[weak]
-            feedback,
+            dialog,
             move |_| {
                 let result = shelter::local::current_executable_sibling(PROGRAM)
                     .and_then(|path| browser.install(&path));
-                match result {
-                    Ok(_) => {
-                        feedback.remove_css_class("error");
-                        feedback
-                            .set_text(&format!("Conexión registrada para {}.", browser.label()));
-                    }
-                    Err(error) => {
-                        feedback.add_css_class("error");
-                        feedback.set_text(&error.to_string());
-                    }
-                }
+                let message = match result {
+                    Ok(_) => format!("Conexión registrada para {}.", browser.label()),
+                    Err(error) => format!("No se pudo registrar {}. {error}", browser.label()),
+                };
+                dialog.add_toast(adw::Toast::new(&message));
             }
         ));
     }
-    group.add(&feedback);
     page.add(&group);
     dialog.add(&page);
 }
