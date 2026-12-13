@@ -119,10 +119,6 @@ fn active_profile(id: &str) -> io::Result<Profile> {
         })
 }
 
-pub fn check_active(id: &str) -> io::Result<()> {
-    active_profile(id).map(|_| ())
-}
-
 pub fn check_device(id: &str, device: &str) -> io::Result<()> {
     let profile = active_profile(id)?;
     let device_kind = command(&[

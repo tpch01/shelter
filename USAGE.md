@@ -1,7 +1,7 @@
 # Shelter for Linux (early prototype)
 
 Shelter downloads HTTP and HTTPS URLs to a folder you choose. The Add Download
-dialog accepts optional request headers and can use up to eight connections for large
+dialog accepts optional request headers and can use up to sixteen connections for large
 files on servers that provide byte ranges and a strong ETag. Public MediaFire
 file and view links resolve to the download, and public folder links open a
 file picker that includes entries from subfolders.
@@ -43,7 +43,8 @@ Pause closes the current stream when the worker can stop reading and frees
 a slot in the queue. When Shelter reopens, waiting jobs without custom headers
 can start automatically. Previously active downloads appear paused. Use
 **Resume** to continue from the last saved bytes when the server returns a
-matching range and validator. Shelter can start over if it cannot use that
+matching range and validator. Shelter uses a strong ETag when available, or
+Last-Modified otherwise. Shelter can start over if it cannot use that
 range. Re-enter custom headers when prompted after a restart.
 
 Download preferences control the active download limit, whether new jobs start
@@ -65,12 +66,24 @@ Unlimited removes the cap, and Custom accepts a limit in KiB/s. Shelter divides
 the active cap between the HTTP budget and running external engines. yt-dlp
 restarts with its saved fragments when its share changes.
 
+Balanced caps each download at 5 MiB/s and Quiet caps it at 1 MiB/s.
+Balanced caps torrent uploads at 5 MiB/s total and 1 MiB/s per torrent.
+Quiet uses 512 KiB/s total and 256 KiB/s per torrent. A lower upload limit
+set in Network preferences still applies.
+
 **Preferencias → Red** sets the HTTP proxy, torrent upload policy, upload cap,
 incoming port, network interface, IP blocklist, and import folder. The proxy
-accepts an HTTP endpoint without credentials. The blocklist accepts IPv4 and
+accepts an HTTP or SOCKS5 endpoint without credentials. SOCKS5 host names are
+resolved locally for direct HTTP requests. Torrent peer traffic is configured
+through the engine's BitTorrent proxy. HTTP, media extraction, a local magnet
+peer, an HTTP tracker and a web seed have been tested through SOCKS5 on macOS.
+The tracker and web seed hostnames were sent to the proxy; a direct HTTP request
+sent an already-resolved address. HTTP and peer connections were also tested
+against proxy failure. DNS traffic, UDP trackers and Linux routing still need
+end-to-end verification. The blocklist accepts IPv4 and
 IPv6 addresses and CIDRs, one per line. A new `.torrent` in the import folder
-opens its contents for review. The upload switch defaults to off. Turning it
-on enables file uploads during transfers and lets each new torrent opt into
+opens its contents for review. The upload switch defaults to on for new installations.
+It enables file uploads during transfers and lets each new torrent opt into
 seeding at a specific ratio.
 
 For torrent routing through an existing VPN, enter the operating system's VPN
@@ -89,8 +102,8 @@ available before Shelter starts torrent transfers or fetches remote
 metadata. Changing the profile or the connection settings pauses affected
 transfers. Resume them once the connection is ready.
 
-Request headers are kept in memory. The history and unfinished transfer
-records use private file permissions. The history can retain source URLs
+The history, unfinished transfer records and saved request headers use
+private file permissions. The history can retain source URLs
 for downloading again, or omit them from new entries through **Preferencias → Red**. Unfinished jobs keep their sources for recovery. The app
 suppresses raw engine diagnostics, which can contain URLs and tracker data.
 
@@ -151,6 +164,9 @@ them. Installing it grants access to HTTP(S) cookies so it can hand off
 downloads from signed-in sites. Downloads requiring unsupported browser-only
 session behavior should be kept in the browser.
 
+When a download returns an HTML page, the row menu can open the source in
+the system browser to continue signing in.
+
 Native messaging references for [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 and [Chromium](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).
 
@@ -160,7 +176,17 @@ With Shelter open, run `shelter-cli --help` to see the available commands.
 For example, `shelter-cli add URL --paused` returns an ID that you can pass
 to `inspect`, `resume`, or `wait`. Responses are JSON. Use the same UUID in
 `--request-id` when replaying an add with the same arguments after a timeout.
+If an interrupted add returns `outcome_unknown`, inspect the list before
+submitting another request; Shelter will not replay that uncertain request.
 Use `--headers-file` for HTTP request headers.
+Run `shelter-cli media-preview URL` to list available media format IDs. Pass an
+ID with `shelter-cli add URL --kind media --format ID`; Shelter checks the
+format again and adds audio when that video stream requires it.
+Use `shelter-cli import-links FILE --paused` to queue a text list, or pass
+`-` to read from standard input. The JSON result lists accepted items,
+failed additions and invalid line numbers. Partial success returns exit
+code 1. The `wait` command returns exit code 4 when the source requires
+browser interaction.
 
 The CLI connects over a Unix socket restricted to the same account as
 Shelter. Install the optional Codex skill with `make install-agent`; set

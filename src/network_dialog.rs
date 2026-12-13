@@ -26,7 +26,7 @@ pub fn add_page(dialog: &adw::PreferencesWindow, queue: &Rc<Queue>) {
         .title("Red")
         .description("Cambiar los ajustes de conexión pausa las descargas afectadas.")
         .build();
-    let proxy = entry(&general, "Proxy HTTP", &settings.proxy);
+    let proxy = entry(&general, "Proxy HTTP o SOCKS5", &settings.proxy);
     let torrents = adw::PreferencesGroup::builder()
         .title("Torrents")
         .description(

@@ -1,4 +1,4 @@
-use crate::{download_name, media, request_with_retry, safe_filename, torrent, Update};
+use crate::{download_name, media, request_once, safe_filename, torrent, Update};
 use reqwest::blocking::Response;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, ETAG, IF_RANGE,
@@ -20,13 +20,7 @@ use url::Url;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CHECKPOINT: u64 = 4 * 1024 * 1024;
-const RETRY_DELAYS: [std::time::Duration; 5] = [
-    std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(5),
-    std::time::Duration::from_secs(15),
-    std::time::Duration::from_secs(30),
-    std::time::Duration::from_secs(60),
-];
+pub const MAX_CONNECTIONS: u8 = 16;
 
 #[derive(Debug)]
 pub struct TorrentRedirect(pub String);
@@ -155,6 +149,10 @@ pub struct Failure {
     message: String,
     pub conflict: bool,
     cancelled: bool,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub requires_browser: bool,
 }
 
 impl Failure {
@@ -163,6 +161,8 @@ impl Failure {
             message: error_message(error),
             conflict: error.is::<Conflict>(),
             cancelled,
+            retryable: !cancelled && retryable_error(error),
+            requires_browser: !cancelled && error.is::<BrowserRequired>(),
         }
     }
 
@@ -183,16 +183,49 @@ impl Failure {
     }
 }
 
+#[derive(Debug)]
+struct BrowserRequired;
+
+impl std::fmt::Display for BrowserRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.")
+    }
+}
+
+impl Error for BrowserRequired {}
+
+fn retryable_error(error: &(dyn Error + 'static)) -> bool {
+    error.is::<NetworkInterrupted>()
+        || error
+            .downcast_ref::<crate::HttpStatus>()
+            .is_some_and(|status| crate::retryable_http_status(status.0))
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout() || error.is_body())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Transfer {
     url: String,
     name: String,
     total: Option<u64>,
-    #[serde(default, alias = "etag")]
-    validator: Option<String>,
+    #[serde(default, alias = "validator")]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
     committed: u64,
     device: u64,
     inode: u64,
+}
+
+impl Transfer {
+    fn validator(&self) -> Option<&str> {
+        self.etag.as_deref().or(self.last_modified.as_deref())
+    }
+
+    fn parallel_validator(&self) -> Option<&str> {
+        self.etag.as_deref().filter(|value| is_strong_etag(value))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -392,14 +425,14 @@ impl Job {
     }
 
     pub fn with_connections(mut self, count: u8) -> Self {
-        self.connections = Some(count.clamp(1, 8));
+        self.connections = Some(count.clamp(1, MAX_CONNECTIONS));
         self
     }
 
     fn connections(&self) -> u8 {
         self.connections
             .unwrap_or(if self.parallel { 2 } else { 1 })
-            .clamp(1, 8)
+            .clamp(1, MAX_CONNECTIONS)
     }
 
     pub fn kind_label(&self) -> &'static str {
@@ -755,6 +788,7 @@ pub struct Controls<'a> {
     pub updates: &'a Sender<Update>,
     pub yield_when_paused: bool,
     pub traffic: Option<&'a crate::traffic::Meter>,
+    pub transfer_traffic: Option<&'a crate::traffic::Meter>,
     pub torrent: Option<(&'a torrent::Policy, &'a AtomicBool)>,
     pub proxy: Option<&'a Url>,
 }
@@ -787,6 +821,10 @@ impl Controls<'_> {
 
     fn account(&self, bytes: usize) -> Result<()> {
         if let Some(traffic) = self.traffic {
+            if let Some(transfer) = self.transfer_traffic {
+                transfer.set_rate(traffic.transfer_cap());
+                transfer.account(bytes, || self.check_stream())?;
+            }
             traffic.account(bytes, || self.check_stream())?;
         }
         Ok(())
@@ -814,17 +852,39 @@ pub fn download(
     } else if let Some(selection) = job.media.clone() {
         download_media(job, store, keep_both, controls, &selection)
     } else {
-        run_attempts(job, store, headers, keep_both, controls)
+        loop {
+            match download_attempt(job, store, headers, keep_both, controls) {
+                Err(error) if error.is::<StreamPaused>() && !controls.yield_when_paused => {
+                    controls.wait()?;
+                }
+                result => break result,
+            }
+        }
     };
     if let Err(error) = &result {
         if paused_error(error.as_ref()) {
             job.queue_state = QueueState::Paused;
             job.save(store)?;
         } else {
-            job.failure = Some(Failure::new(
+            let mut failure = Failure::new(
                 error.as_ref(),
                 controls.cancelled.load(Ordering::Relaxed),
-            ));
+            );
+            if !failure.is_cancelled()
+                && job.transfer.is_some()
+                && error
+                    .downcast_ref::<crate::HttpStatus>()
+                    .is_some_and(|status| expired_share(status.0))
+                && Url::parse(&job.source).is_ok_and(|url| {
+                    matches!(
+                        crate::mediafire::share(&url),
+                        Some(crate::mediafire::Share::File)
+                    )
+                })
+            {
+                failure.retryable = true;
+            }
+            job.failure = Some(failure);
             // The preceding checkpoint remains valid if status metadata cannot be saved.
             let _ = job.save(store);
         }
@@ -1017,7 +1077,8 @@ fn download_media(
                 url: job.source.clone(),
                 name: name.clone(),
                 total: Some(bytes),
-                validator: None,
+                etag: None,
+                last_modified: None,
                 committed: bytes,
                 device: meta.dev(),
                 inode: meta.ino(),
@@ -1048,7 +1109,8 @@ fn download_media(
             url: job.source.clone(),
             name: name.clone(),
             total: Some(meta.len()),
-            validator: None,
+            etag: None,
+            last_modified: None,
             committed: meta.len(),
             device: meta.dev(),
             inode: meta.ino(),
@@ -1122,54 +1184,6 @@ fn publish_media_collection(
     unreachable!()
 }
 
-fn run_attempts(
-    job: &mut Job,
-    store: &Path,
-    headers: &HeaderMap,
-    keep_both: bool,
-    controls: &Controls<'_>,
-) -> Result<PathBuf> {
-    let mut retries = 0;
-    loop {
-        let result = download_attempt(job, store, headers, keep_both, controls);
-        match &result {
-            Err(error) if error.is::<StreamPaused>() => controls.wait()?,
-            Err(error)
-                if retries < RETRY_DELAYS.len()
-                    && (error.is::<NetworkInterrupted>()
-                        || error
-                            .downcast_ref::<crate::HttpStatus>()
-                            .is_some_and(|status| {
-                                matches!(status.0.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
-                            })
-                        || error
-                            .downcast_ref::<crate::HttpStatus>()
-                            .is_some_and(|status| {
-                                job.transfer.is_some()
-                                    && matches!(
-                                        crate::mediafire::share(&Url::parse(&job.source).unwrap()),
-                                        Some(crate::mediafire::Share::File)
-                                    )
-                                    && expired_share(status.0)
-                            })) =>
-            {
-                retries += 1;
-                let delay = RETRY_DELAYS[retries - 1];
-                let seconds = delay.as_secs();
-                for remaining in (1..=seconds).rev() {
-                    let _ = controls.updates.send(Update::Retry(format!(
-                        "Reintentando en {remaining} s · {retries}/{}",
-                        RETRY_DELAYS.len()
-                    )));
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    controls.check_stream()?;
-                }
-            }
-            _ => return result,
-        }
-    }
-}
-
 fn expired_share(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 401 | 403 | 404 | 410)
 }
@@ -1204,7 +1218,7 @@ fn download_attempt(
         .as_ref()
         .map_or(0, |transfer| transfer.committed);
     let resumed = match &job.transfer {
-        Some(transfer) => match (transfer.total, transfer.validator.as_deref()) {
+        Some(transfer) => match (transfer.total, transfer.validator()) {
             (Some(total), Some(validator)) if bytes > 0 && bytes < total => {
                 match range_response(
                     &Url::parse(&transfer.url)?,
@@ -1218,7 +1232,7 @@ fn download_attempt(
                     Err(error)
                         if is_mediafire
                             && error.downcast_ref::<crate::HttpStatus>().is_some_and(
-                                |status| matches!(status.0.as_u16(), 401 | 403 | 404 | 410),
+                                |status| expired_share(status.0),
                             ) =>
                     {
                         None
@@ -1242,8 +1256,7 @@ fn download_attempt(
         } else {
             (source.clone(), None)
         };
-        let response =
-            request_with_retry(&resolved, headers, controls.cancelled, controls.proxy, None)?;
+        let response = request_once(&resolved, headers, controls.cancelled, controls.proxy, None)?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(format!(
                 "Unexpected HTTP status for a full download: {}",
@@ -1264,7 +1277,7 @@ fn download_attempt(
             return Err(Box::new(TorrentRedirect(response.url().to_string())));
         }
         if response_is_html(&response) && !allows_html_download(&source, Some(&name)) {
-            return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
+            return Err(BrowserRequired.into());
         }
         let _ = controls.updates.send(Update::Name(name.clone()));
         check_destination(job, &name, keep_both)?;
@@ -1300,7 +1313,8 @@ fn download_attempt(
             url: response.url().to_string(),
             name,
             total: response.content_length(),
-            validator: response_validator(&response),
+            etag: strong_etag(&response),
+            last_modified: last_modified(&response),
             committed: 0,
             device: info.dev(),
             inode: info.ino(),
@@ -1319,16 +1333,13 @@ fn download_attempt(
             job, store, &transfer, headers, controls, &mut file, &mut bytes,
         )
     } else {
-        stream(
-            job, store, headers, controls, response, &mut file, &mut bytes,
-        )
+        stream(job, store, controls, response, &mut file, &mut bytes)
     };
     // Record only bytes from completed writes. Uncheckpointed bytes are discarded on recovery.
     job.checkpoint(store, &file, bytes)?;
     result?;
     let source = Url::parse(&job.source)?;
-    let allows_html = allows_html_download(&source, Some(&transfer.name));
-    if !allows_html {
+    if !allows_html_download(&source, Some(&transfer.name)) {
         let mut sample = [0; 1024];
         let mut input = File::open(job.partial())?;
         let count = input.read(&mut sample)?;
@@ -1338,7 +1349,7 @@ fn download_attempt(
             .trim_start()
             .to_ascii_lowercase();
         if text.starts_with("<!doctype html") || text.starts_with("<html") {
-            return Err("El servidor devolvió una página HTML. Puede ser necesario iniciar sesión en el navegador.".into());
+            return Err(BrowserRequired.into());
         }
     }
     job.publication = Some(Publication {
@@ -1370,7 +1381,7 @@ fn open_partial(path: &Path, transfer: &Transfer) -> io::Result<File> {
 }
 
 fn supports_parallel(response: &Response, transfer: &Transfer, bytes: u64) -> bool {
-    transfer.validator.is_some()
+    transfer.parallel_validator().is_some()
         && transfer
             .total
             .is_some_and(|total| total - bytes >= CHECKPOINT * 2)
@@ -1391,7 +1402,7 @@ fn parallel_stream(
     bytes: &mut u64,
 ) -> Result<()> {
     let total = transfer.total.unwrap();
-    let validator = transfer.validator.as_deref().unwrap();
+    let etag = transfer.parallel_validator().unwrap();
     let url = Url::parse(&transfer.url)?;
     while *bytes < total {
         controls.wait()?;
@@ -1400,9 +1411,8 @@ fn parallel_stream(
             .saturating_add(CHECKPOINT * u64::from(job.connections()))
             .min(total);
         let read_chunk = |start: u64, end: u64| -> Result<Vec<u8>> {
-            let response =
-                range_response(&url, headers, controls, validator, start, end - 1, total)?
-                    .ok_or("Server did not return the requested segment")?;
+            let response = range_response(&url, headers, controls, etag, start, end - 1, total)?
+                .ok_or("Server did not return the requested segment")?;
             let mut data = Vec::with_capacity((end - start) as usize);
             let mut response = response.take(end - start + 1);
             let mut buffer = [0; 64 * 1024];
@@ -1441,20 +1451,20 @@ fn parallel_stream(
             controls.wait()?;
             let response = if start == 0 {
                 let response =
-                    request_with_retry(&url, headers, controls.cancelled, controls.proxy, None)?;
+                    request_once(&url, headers, controls.cancelled, controls.proxy, None)?;
                 if response.url() != &url
                     || response.status() != reqwest::StatusCode::OK
-                    || response_validator(&response).as_deref() != Some(validator)
+                    || strong_etag(&response).as_deref() != Some(etag)
                     || response.content_length() != Some(total)
                 {
                     return Err("The remote file changed while downloading".into());
                 }
                 response
             } else {
-                range_response(&url, headers, controls, validator, start, total - 1, total)?
+                range_response(&url, headers, controls, etag, start, total - 1, total)?
                     .ok_or("Server did not provide a safe matching range after a segment failed")?
             };
-            return stream(job, store, headers, controls, response, file, bytes);
+            return stream(job, store, controls, response, file, bytes);
         };
         controls.wait()?;
         for chunk in chunks {
@@ -1496,7 +1506,7 @@ pub fn paused_error(error: &(dyn Error + 'static)) -> bool {
 fn interrupted(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
     ) {
         return true;
     }
@@ -1504,7 +1514,7 @@ fn interrupted(error: &io::Error) -> bool {
     while let Some(cause) = source {
         if cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
+            .is_some_and(|error| error.is_timeout() || error.is_body())
             || cause
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
@@ -1519,7 +1529,6 @@ fn interrupted(error: &io::Error) -> bool {
 fn stream(
     job: &mut Job,
     store: &Path,
-    headers: &HeaderMap,
     controls: &Controls<'_>,
     mut response: Response,
     file: &mut File,
@@ -1528,7 +1537,6 @@ fn stream(
     let transfer = job.transfer.clone().unwrap();
     let mut last_update = None;
     let mut buffer = [0; 64 * 1024];
-    let mut recovery_attempts = 0;
     loop {
         controls.check_stream()?;
         let read = response.read(&mut buffer);
@@ -1562,32 +1570,16 @@ fn stream(
             }
             _ => {}
         }
-        if let (Some(total), Some(validator)) = (transfer.total, transfer.validator.as_deref()) {
-            if *bytes > 0 && *bytes < total && recovery_attempts < 2 {
-                recovery_attempts += 1;
-                response = range_response(
-                    &Url::parse(&transfer.url)?,
-                    headers,
-                    controls,
-                    validator,
-                    *bytes,
-                    total - 1,
-                    total,
-                )?
-                .ok_or("Server did not provide a safe matching range for resumption")?;
-                continue;
-            }
-        }
         return match read {
             Err(error) if interrupted(&error) => Err(NetworkInterrupted(format!(
                 "Network interrupted while reading the file ({bytes} bytes saved): {error}"
             ))
             .into()),
             Err(error) => Err(format!("Incomplete download after {bytes} bytes: {error}").into()),
-            Ok(_) => Err(format!(
+            Ok(_) => Err(NetworkInterrupted(format!(
                 "Incomplete download: received {bytes} of {} bytes",
                 transfer.total.unwrap()
-            )
+            ))
             .into()),
         };
     }
@@ -1595,18 +1587,19 @@ fn stream(
 
 fn strong_etag(response: &Response) -> Option<String> {
     let etag = response.headers().get(ETAG)?.to_str().ok()?;
-    let opaque = etag.strip_prefix('"')?.strip_suffix('"')?;
-    (!opaque.contains('"')).then(|| etag.to_owned())
+    is_strong_etag(etag).then(|| etag.to_owned())
 }
 
-fn response_validator(response: &Response) -> Option<String> {
-    strong_etag(response).or_else(|| {
-        response
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    })
+fn is_strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .is_some_and(|opaque| !opaque.contains('"'))
+}
+
+fn last_modified(response: &Response) -> Option<String> {
+    let value = response.headers().get(LAST_MODIFIED)?.to_str().ok()?.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn range_response(
@@ -1621,8 +1614,7 @@ fn range_response(
     let mut headers = headers.clone();
     headers.insert(RANGE, format!("bytes={start}-{end}").parse()?);
     headers.insert(IF_RANGE, HeaderValue::from_str(validator)?);
-    let response = match request_with_retry(url, &headers, controls.cancelled, controls.proxy, None)
-    {
+    let response = match request_once(url, &headers, controls.cancelled, controls.proxy, None) {
         Err(error)
             if error
                 .downcast_ref::<crate::HttpStatus>()
@@ -1640,7 +1632,11 @@ fn range_response(
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             == Some(&expected_range)
-        && response_validator(&response).as_deref() == Some(validator)
+        && if validator.starts_with('"') {
+            strong_etag(&response).as_deref() == Some(validator)
+        } else {
+            last_modified(&response).as_deref() == Some(validator)
+        }
         && response.content_length() == Some(end - start + 1);
     Ok(valid.then_some(response))
 }
@@ -1838,6 +1834,56 @@ pub fn error_message(error: &(dyn Error + 'static)) -> String {
 #[cfg(test)]
 mod removal_tests {
     use super::*;
+
+    #[test]
+    fn accepts_up_to_sixteen_connections_and_preserves_them_in_the_recipe() {
+        let url = Url::parse("https://example.test/file").unwrap();
+        let job = Job::new(&url, PathBuf::from("/tmp"), false, false).with_connections(16);
+        assert_eq!(job.connections(), 16);
+        assert_eq!(job.recipe().fresh_job().unwrap().connections(), 16);
+        assert_eq!(job.with_connections(17).connections(), 16);
+    }
+
+    #[test]
+    fn classifies_temporary_failures_without_retrying_cancellations() {
+        let temporary = crate::HttpStatus(reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let permanent = crate::HttpStatus(reqwest::StatusCode::NOT_FOUND);
+        assert!(Failure::new(&temporary, false).retryable);
+        assert!(!Failure::new(&temporary, true).retryable);
+        assert!(!Failure::new(&permanent, false).retryable);
+    }
+
+    #[test]
+    fn reads_transfer_records_created_before_last_modified_was_saved() {
+        let transfer: Transfer = serde_json::from_str(
+            r#"{"url":"https://example.test/file","name":"file","total":10,"etag":"\"old\"","committed":5,"device":1,"inode":2}"#,
+        )
+        .unwrap();
+        assert_eq!(transfer.validator(), Some("\"old\""));
+        assert!(transfer.last_modified.is_none());
+    }
+
+    #[test]
+    fn reads_develop_transfer_validators_without_using_dates_for_parallel_ranges() {
+        let record = serde_json::json!({
+            "url": "https://example.test/file",
+            "name": "file",
+            "total": 10,
+            "committed": 5,
+            "device": 1,
+            "inode": 2
+        });
+        for (validator, expected_parallel) in [
+            ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+            (r#""current""#, Some(r#""current""#)),
+        ] {
+            let mut record = record.clone();
+            record["validator"] = validator.into();
+            let transfer: Transfer = serde_json::from_value(record).unwrap();
+            assert_eq!(transfer.validator(), Some(validator));
+            assert_eq!(transfer.parallel_validator(), expected_parallel);
+        }
+    }
 
     #[test]
     fn keeps_partial_data_when_removing_only_the_record() {

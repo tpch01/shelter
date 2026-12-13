@@ -11,7 +11,7 @@ const HELP: &str = "Shelter command-line client
 
   shelter-cli add SOURCE [--destination DIR] [--paused|--start]
                        [--kind direct|media|torrent] [--request-id UUID]
-                       [--headers-file FILE] [--format best|audio|mp3]
+                       [--headers-file FILE] [--format best|audio|mp3|FORMAT_ID]
                        [--files 1,2] [--sequential] [--seed-ratio RATIO]
   shelter-cli list
   shelter-cli inspect ID
@@ -24,6 +24,8 @@ const HELP: &str = "Shelter command-line client
   shelter-cli limits [unlimited|balanced|quiet|custom KIB_PER_SECOND]
   shelter-cli torrent-preview SOURCE
   shelter-cli torrent-files ID [--select 1,2]
+  shelter-cli media-preview URL
+  shelter-cli import-links FILE [--destination DIR] [--paused|--start]
 
 Run Shelter before using the CLI. Each command returns JSON.";
 
@@ -38,7 +40,14 @@ fn main() -> ExitCode {
     } else {
         parse(&args)
             .and_then(|request| call(&request))
-            .map(|result| (result, 0))
+            .map(|result| {
+                let code = u8::from(["failed", "invalid_lines"].iter().any(|key| {
+                    result[*key]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())
+                }));
+                (result, code)
+            })
     };
     let (reply, code) = match result {
         Ok((result, code)) => (Reply::Success { result }, code),
@@ -263,6 +272,40 @@ fn parse(args: &[String]) -> Result<Request, String> {
         "torrent-preview" => Request::PreviewTorrent {
             source: source(take(&mut args, "torrent source")?)?,
         },
+        "media-preview" => Request::PreviewMedia {
+            source: source(take(&mut args, "media URL")?)?,
+        },
+        "import-links" => {
+            let file = take(&mut args, "link file")?;
+            let input: Box<dyn Read> = if file == "-" {
+                Box::new(io::stdin())
+            } else {
+                Box::new(File::open(file).map_err(|error| error.to_string())?)
+            };
+            let mut text = String::new();
+            input
+                .take(256 * 1024 + 1)
+                .read_to_string(&mut text)
+                .map_err(|error| error.to_string())?;
+            if text.len() > 256 * 1024 {
+                return Err("The CLI link file exceeds 256 KiB".into());
+            }
+            let mut destination = None;
+            let mut paused = None;
+            while let Some(flag) = args.next() {
+                match flag {
+                    "--destination" => destination = Some(absolute(take(&mut args, "directory")?)?),
+                    "--paused" => paused = Some(true),
+                    "--start" => paused = Some(false),
+                    _ => return Err(fail(flag)),
+                }
+            }
+            Request::ImportLinks {
+                text,
+                destination,
+                paused,
+            }
+        }
         "torrent-files" => {
             let id = take(&mut args, "download ID")?.into();
             let select = match args.next() {
@@ -306,8 +349,33 @@ fn wait(args: &[String]) -> Result<(Value, u8), String> {
         match item["state"].as_str() {
             Some("completed") => return Ok((item, 0)),
             Some("failed" | "cancelled") => return Ok((item, 2)),
+            Some("browser_session_required") => return Ok((item, 4)),
             _ if Instant::now() >= deadline => return Ok((item, 3)),
             _ => std::thread::sleep(Duration::from_millis(250)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_media_preview_and_specific_format_requests() {
+        let preview =
+            parse(&["media-preview".into(), "https://example.test/video".into()]).unwrap();
+        assert!(matches!(preview, Request::PreviewMedia { .. }));
+        let add = parse(&[
+            "add".into(),
+            "https://example.test/video".into(),
+            "--kind".into(),
+            "media".into(),
+            "--format".into(),
+            "137".into(),
+        ])
+        .unwrap();
+        assert!(
+            matches!(add, Request::Add { item } if item.media_format.as_deref() == Some("137"))
+        );
     }
 }

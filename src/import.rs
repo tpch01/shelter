@@ -287,19 +287,30 @@ fn app_links(url: &Url) -> Result<Vec<Url>, String> {
 }
 
 fn parse(text: &str) -> Result<Vec<Url>, String> {
+    let (links, invalid) = parse_batch(text)?;
+    if let Some(line) = invalid.first() {
+        return Err(format!("Line {line} contains an invalid download URL."));
+    }
+    Ok(links)
+}
+
+pub(crate) fn parse_batch(text: &str) -> Result<(Vec<Url>, Vec<usize>), String> {
     if text.len() as u64 > MAX_IMPORT {
         return Err("The link list exceeds 1 MiB.".into());
     }
     let mut seen = HashSet::new();
     let mut links = Vec::new();
+    let mut invalid = Vec::new();
     for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
         if line.starts_with('#') {
             continue;
         }
         for token in line.split_whitespace() {
-            let url = web_or_magnet(token)
-                .ok_or_else(|| format!("Line {} contains an invalid download URL.", index + 1))?;
+            let Some(url) = web_or_magnet(token) else {
+                invalid.push(index + 1);
+                continue;
+            };
             if seen.insert(url.clone()) {
                 if links.len() >= 500 {
                     return Err("Import up to 500 links at a time.".into());
@@ -308,7 +319,7 @@ fn parse(text: &str) -> Result<Vec<Url>, String> {
             }
         }
     }
-    Ok(links)
+    Ok((links, invalid))
 }
 
 #[cfg(test)]

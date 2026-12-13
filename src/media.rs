@@ -476,6 +476,102 @@ mod tests {
 
     #[test]
     #[ignore = "requires yt-dlp and FFmpeg on PATH"]
+    fn previews_and_downloads_media_through_socks5() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_url = Url::parse(&format!("socks5://{}", proxy.local_addr().unwrap())).unwrap();
+        // This port has no server: the fixture is only available through the proxy.
+        let source = Url::parse("http://127.0.0.1:1/tone.wav").unwrap();
+        let cancelled = AtomicBool::new(false);
+        let root = std::env::temp_dir().join(format!(
+            "shelter-socks-media-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        fs::create_dir(&root).unwrap();
+        let paused = (Mutex::new(false), Condvar::new());
+        let (updates, _) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| -> std::result::Result<_, String> {
+                let preview =
+                    preview(&source, &cancelled, Some(&proxy_url)).map_err(|e| e.to_string())?;
+                let selection = Selection {
+                    title: preview.title,
+                    format: Format::Mp3,
+                    collection: preview.collection,
+                };
+                let mut job = crate::direct::Job::new(&source, root.clone(), false, false)
+                    .with_media(selection);
+                let store = root.join("records");
+                job.save(&store).map_err(|e| e.to_string())?;
+                crate::direct::download(
+                    &mut job,
+                    &store,
+                    &Default::default(),
+                    false,
+                    &Controls {
+                        cancelled: &cancelled,
+                        paused: &paused,
+                        updates: &updates,
+                        yield_when_paused: true,
+                        traffic: None,
+                        transfer_traffic: None,
+                        torrent: None,
+                        proxy: Some(&proxy_url),
+                    },
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut requests = 0;
+            let mut body = Vec::from(&b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0"[..]);
+            body.resize(16_044, 0);
+            let deadline = Instant::now() + Duration::from_secs(55);
+            while !worker.is_finished() && Instant::now() < deadline {
+                match proxy.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        let mut greeting = [0; 2];
+                        stream.read_exact(&mut greeting).unwrap();
+                        assert_eq!(greeting[0], 5);
+                        let mut methods = vec![0; greeting[1] as usize];
+                        stream.read_exact(&mut methods).unwrap();
+                        assert!(methods.contains(&0));
+                        stream.write_all(&[5, 0]).unwrap();
+                        let mut connect = [0; 10];
+                        stream.read_exact(&mut connect).unwrap();
+                        assert_eq!(connect, [5, 1, 0, 1, 127, 0, 0, 1, 0, 1]);
+                        stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+                        let mut request = [0; 8192];
+                        let count = stream.read(&mut request).unwrap();
+                        assert!(count > 0);
+                        requests += 1;
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                        if !request.starts_with(b"HEAD ") {
+                            let _ = stream.write_all(&body);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(error) => panic!("Proxy fixture failed: {error}"),
+                }
+            }
+            if !worker.is_finished() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            assert!(requests > 0, "yt-dlp did not use the SOCKS proxy");
+            worker.join().unwrap()
+        });
+        let output = result.unwrap();
+        assert_eq!(output.extension().unwrap(), "mp3");
+        assert!(fs::metadata(output).unwrap().len() > 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires yt-dlp and FFmpeg on PATH"]
     fn previews_and_extracts_audio_from_a_local_source() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let source =
@@ -509,6 +605,7 @@ mod tests {
                         updates: &updates,
                         yield_when_paused: true,
                         traffic: Some(&meter),
+                        transfer_traffic: None,
                         torrent: None,
                         proxy: None,
                     },

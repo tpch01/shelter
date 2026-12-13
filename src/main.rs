@@ -250,7 +250,7 @@ fn build_ui(app: &adw::Application) {
                 .title("Conexiones")
                 .subtitle("Si el servidor lo permite")
                 .build();
-            let connections = gtk::SpinButton::with_range(1.0, 8.0, 1.0);
+            let connections = gtk::SpinButton::with_range(1.0, f64::from(direct::MAX_CONNECTIONS), 1.0);
             connections.set_value(f64::from(queue.download_connections()));
             connections.set_valign(gtk::Align::Center);
             ui::accessible_label(&connections, "Conexiones si el servidor lo permite");
@@ -374,7 +374,6 @@ fn choose_download_folder(
 enum Update {
     Name(String),
     Progress(u64, Option<u64>),
-    Retry(String),
     Torrent(torrent::Activity),
     TorrentFiles(Vec<torrent::TorrentFile>),
     Finished(Box<direct::Job>, queue::Finished),
@@ -546,12 +545,51 @@ impl std::fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
+fn retryable_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn wait_for_request_retry(cancelled: &AtomicBool, delay: Duration) -> Result<(), &'static str> {
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Download cancelled");
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
 fn request_with_retry(
     url: &url::Url,
     headers: &reqwest::header::HeaderMap,
     cancelled: &AtomicBool,
     proxy: Option<&url::Url>,
     interface: Option<&str>,
+) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
+    request(url, headers, cancelled, proxy, interface, 3)
+}
+
+fn request_once(
+    url: &url::Url,
+    headers: &reqwest::header::HeaderMap,
+    cancelled: &AtomicBool,
+    proxy: Option<&url::Url>,
+    interface: Option<&str>,
+) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
+    request(url, headers, cancelled, proxy, interface, 1)
+}
+
+fn request(
+    url: &url::Url,
+    headers: &reqwest::header::HeaderMap,
+    cancelled: &AtomicBool,
+    proxy: Option<&url::Url>,
+    interface: Option<&str>,
+    max_attempts: u64,
 ) -> Result<reqwest::blocking::Response, Box<dyn std::error::Error>> {
     let restrict_redirects = headers
         .keys()
@@ -583,25 +621,25 @@ fn request_with_retry(
         client = client.interface(interface);
     }
     let client = client.build()?;
-    for attempt in 0..3 {
+    for attempt in 0..max_attempts {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Download cancelled".into());
         }
         match client.get(url.clone()).headers(headers.clone()).send() {
             Ok(response)
-                if attempt < 2
-                    && (response.status().is_server_error()
-                        || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS) => {}
+                if attempt + 1 < max_attempts && retryable_http_status(response.status()) => {}
             Ok(response) if !response.status().is_success() => {
                 return Err(HttpStatus(response.status()).into())
             }
             Ok(response) => return Ok(response),
-            Err(error) if attempt == 2 || !(error.is_connect() || error.is_timeout()) => {
-                return Err(format!("Network request failed: {}", error.without_url()).into())
+            Err(error)
+                if attempt + 1 == max_attempts || !(error.is_connect() || error.is_timeout()) =>
+            {
+                return Err(error.without_url().into())
             }
             Err(_) => {}
         }
-        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+        wait_for_request_retry(cancelled, Duration::from_millis(250 * (attempt + 1)))?;
     }
     unreachable!("the last request returns a result")
 }
@@ -724,6 +762,31 @@ mod tests {
                 updates: sender,
                 yield_when_paused: false,
                 traffic: None,
+                transfer_traffic: None,
+                torrent: None,
+                proxy: None,
+            },
+        )
+    }
+
+    fn retry_saved(
+        directory: &std::path::Path,
+        sender: &mpsc::Sender<Update>,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let store = directory.join("records");
+        let mut job = direct::Job::load_all(&store)?.pop().unwrap()?;
+        direct::download(
+            &mut job,
+            &store,
+            &Default::default(),
+            false,
+            &direct::Controls {
+                cancelled: &AtomicBool::new(false),
+                paused: &(Mutex::new(false), Condvar::new()),
+                updates: sender,
+                yield_when_paused: false,
+                traffic: None,
+                transfer_traffic: None,
                 torrent: None,
                 proxy: None,
             },
@@ -802,7 +865,6 @@ mod tests {
     fn restores_a_checkpoint_and_discards_uncommitted_bytes() {
         let (url, server) = serve(vec![
             ("get /file.txt", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"same\"\r\nConnection: close\r\n\r\nhello"),
-            ("range: bytes=5-9", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"changed\"\r\nConnection: close\r\n\r\nother"),
             ("range: bytes=5-9", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"same\"\r\nConnection: close\r\n\r\nworld"),
         ]);
         let directory = fixture_directory();
@@ -816,6 +878,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: false,
             traffic: None,
+            transfer_traffic: None,
             torrent: None,
             proxy: None,
         };
@@ -850,6 +913,40 @@ mod tests {
     }
 
     #[test]
+    fn restores_last_modified_validator_from_saved_job() {
+        let (url, server) = serve(vec![
+            ("get /file.txt", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nhello"),
+            ("if-range: wed, 21 oct 2015 07:28:00 gmt", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nworld"),
+        ]);
+        let directory = fixture_directory();
+        let store = directory.join("records");
+        let mut job = direct::Job::new(&url, directory.clone(), false, false);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+            yield_when_paused: false,
+            traffic: None,
+            transfer_traffic: None,
+            torrent: None,
+            proxy: None,
+        };
+        assert!(direct::download(&mut job, &store, &Default::default(), false, &controls).is_err());
+        let mut restored = direct::Job::load_all(&store)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let path =
+            direct::download(&mut restored, &store, &Default::default(), false, &controls).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"helloworld");
+        server.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn keeps_both_files_after_a_destination_conflict() {
         const FULL: &[u8] =
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
@@ -867,6 +964,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: false,
             traffic: None,
+            transfer_traffic: None,
             torrent: None,
             proxy: None,
         };
@@ -972,6 +1070,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: false,
             traffic: Some(&meter),
+            transfer_traffic: None,
             torrent: None,
             proxy: None,
         };
@@ -982,6 +1081,304 @@ mod tests {
         assert_eq!(meter.received(), (SIZE * 2) as u64);
         assert!(bytes[..SIZE].iter().all(|byte| *byte == b'a'));
         assert!(bytes[SIZE..].iter().all(|byte| *byte == b'b'));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_segments_fall_back_once_to_a_validated_single_connection() {
+        check_segment_fallback(true);
+        check_segment_fallback(false);
+    }
+
+    fn check_segment_fallback(matching_validator: bool) {
+        use std::io::BufRead;
+        const SIZE: usize = 4 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..4 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => panic!("Expected request {index}: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = String::new();
+                {
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        request.push_str(&line.to_ascii_lowercase());
+                    }
+                }
+                requests.push(request);
+                if index == 0 {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"same\"\r\nConnection: close\r\n\r\n", SIZE * 2).unwrap();
+                } else if index < 3 {
+                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    let etag = if matching_validator {
+                        "same"
+                    } else {
+                        "changed"
+                    };
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"{etag}\"\r\nConnection: close\r\n\r\n", SIZE * 2).unwrap();
+                    if matching_validator {
+                        stream.write_all(&vec![b'x'; SIZE * 2]).unwrap();
+                    }
+                }
+            }
+            requests
+        });
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let directory = fixture_directory();
+        let store = directory.join("records");
+        let mut job = direct::Job::new(&url, directory.clone(), false, true);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+            yield_when_paused: false,
+            traffic: None,
+            transfer_traffic: None,
+            torrent: None,
+            proxy: None,
+        };
+        let result = direct::download(&mut job, &store, &Default::default(), false, &controls);
+        let requests = server.join().unwrap();
+        assert!(!requests[0].contains("range:"));
+        assert!(requests[1].contains("range:") && requests[2].contains("range:"));
+        assert!(!requests[3].contains("range:"));
+        if matching_validator {
+            assert_eq!(
+                std::fs::read(result.unwrap()).unwrap(),
+                vec![b'x'; SIZE * 2]
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(!directory.join("file.txt").exists());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_later_segments_resume_after_the_last_committed_batch() {
+        use std::io::BufRead;
+        const CHUNK: usize = 4 * 1024 * 1024;
+        const TOTAL: usize = CHUNK * 4;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..6 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => panic!("Expected request {index}: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = String::new();
+                {
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        request.push_str(&line.to_ascii_lowercase());
+                    }
+                }
+                if index == 0 {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nAccept-Ranges: bytes\r\nETag: \"same\"\r\nConnection: close\r\n\r\n").unwrap();
+                } else if index <= 2 {
+                    let start = if request.contains(&format!("range: bytes=0-{}", CHUNK - 1)) {
+                        0
+                    } else {
+                        CHUNK
+                    };
+                    assert!(
+                        request.contains(&format!("range: bytes={start}-{}", start + CHUNK - 1))
+                    );
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{TOTAL}\r\nContent-Length: {CHUNK}\r\nETag: \"same\"\r\nConnection: close\r\n\r\n", start + CHUNK - 1).unwrap();
+                    stream
+                        .write_all(&vec![if start == 0 { b'a' } else { b'b' }; CHUNK])
+                        .unwrap();
+                } else if index <= 4 {
+                    assert!(request.contains("range:"));
+                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    assert!(
+                        request.contains(&format!("range: bytes={}-{}", CHUNK * 2, TOTAL - 1)),
+                        "{request}"
+                    );
+                    assert!(request.contains("if-range: \"same\""));
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{TOTAL}\r\nContent-Length: {}\r\nETag: \"same\"\r\nConnection: close\r\n\r\n", CHUNK * 2, TOTAL - 1, CHUNK * 2).unwrap();
+                    stream.write_all(&vec![b'c'; CHUNK * 2]).unwrap();
+                }
+                requests.push(request);
+            }
+            requests
+        });
+        let directory = fixture_directory();
+        let store = directory.join("records");
+        let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+        let mut job = direct::Job::new(&url, directory.clone(), false, false).with_connections(2);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+            yield_when_paused: false,
+            traffic: None,
+            transfer_traffic: None,
+            torrent: None,
+            proxy: None,
+        };
+        let path =
+            direct::download(&mut job, &store, &Default::default(), false, &controls).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 6);
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(data.len(), TOTAL);
+        assert!(data[..CHUNK].iter().all(|byte| *byte == b'a'));
+        assert!(data[CHUNK..CHUNK * 2].iter().all(|byte| *byte == b'b'));
+        assert!(data[CHUNK * 2..].iter().all(|byte| *byte == b'c'));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn downloads_with_sixteen_concurrent_connections() {
+        use std::io::BufRead;
+        const CHUNK: usize = 4 * 1024 * 1024;
+        const COUNT: usize = 16;
+        const TOTAL: usize = CHUNK * COUNT;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(10)))
+                                .unwrap();
+                            stream
+                                .set_write_timeout(Some(Duration::from_secs(10)))
+                                .unwrap();
+                            break stream;
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(error) => panic!("Expected a parallel request: {error}"),
+                    }
+                }
+            };
+            let read_request = |stream: &mut std::net::TcpStream| {
+                let mut reader = std::io::BufReader::new(stream);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line.to_ascii_lowercase());
+                }
+                request
+            };
+            let mut initial = accept();
+            assert!(!read_request(&mut initial).contains("range:"));
+            write!(initial, "HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\nAccept-Ranges: bytes\r\nETag: \"same\"\r\nConnection: close\r\n\r\n").unwrap();
+            let mut streams: Vec<_> = (0..COUNT).map(|_| accept()).collect();
+            let mut starts = Vec::new();
+            for stream in &mut streams {
+                let request = read_request(stream);
+                let index = (0..COUNT)
+                    .find(|index| {
+                        request.contains(&format!(
+                            "range: bytes={}-{}",
+                            index * CHUNK,
+                            (index + 1) * CHUNK - 1
+                        ))
+                    })
+                    .expect("expected a distinct segment");
+                assert!(request.contains("if-range: \"same\""));
+                starts.push(index);
+                write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{TOTAL}\r\nContent-Length: {CHUNK}\r\nETag: \"same\"\r\nConnection: close\r\n\r\n", index * CHUNK, (index + 1) * CHUNK - 1).unwrap();
+                stream.write_all(&vec![index as u8; CHUNK]).unwrap();
+            }
+            starts.sort_unstable();
+            assert_eq!(starts, (0..COUNT).collect::<Vec<_>>());
+        });
+        let directory = fixture_directory();
+        let store = directory.join("records");
+        let url = url::Url::parse(&format!("http://{address}/file.bin")).unwrap();
+        let mut job = direct::Job::new(&url, directory.clone(), false, false).with_connections(16);
+        job.save(&store).unwrap();
+        let (updates, _) = mpsc::channel();
+        let controls = direct::Controls {
+            cancelled: &AtomicBool::new(false),
+            paused: &(Mutex::new(false), Condvar::new()),
+            updates: &updates,
+            yield_when_paused: false,
+            traffic: None,
+            transfer_traffic: None,
+            torrent: None,
+            proxy: None,
+        };
+        let path =
+            direct::download(&mut job, &store, &Default::default(), false, &controls).unwrap();
+        server.join().unwrap();
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(data.len(), TOTAL);
+        for index in 0..COUNT {
+            assert!(data[index * CHUNK..(index + 1) * CHUNK]
+                .iter()
+                .all(|byte| *byte == index as u8));
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1132,6 +1529,102 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn sends_http_downloads_through_a_socks5_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90]);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut http = [0; 2048];
+            let count = stream.read(&mut http).unwrap();
+            assert!(String::from_utf8_lossy(&http[..count]).contains("GET /file"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+        });
+        let url = url::Url::parse("http://127.0.0.1:8080/file").unwrap();
+        let proxy_url = url::Url::parse(&format!("socks5://{address}")).unwrap();
+        let response = request_once(
+            &url,
+            &Default::default(),
+            &AtomicBool::new(false),
+            Some(&proxy_url),
+            None,
+        )
+        .unwrap();
+        assert_eq!(response.text().unwrap(), "hello");
+        proxy.join().unwrap();
+    }
+
+    #[test]
+    fn unavailable_socks5_proxy_does_not_fall_back_to_direct_http() {
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let unused_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_address = unused_proxy.local_addr().unwrap();
+        drop(unused_proxy);
+        let url = url::Url::parse(&format!(
+            "http://{}/file",
+            destination.local_addr().unwrap()
+        ))
+        .unwrap();
+        let proxy = url::Url::parse(&format!("socks5://{proxy_address}")).unwrap();
+        assert!(request_once(
+            &url,
+            &Default::default(),
+            &AtomicBool::new(false),
+            Some(&proxy),
+            None
+        )
+        .is_err());
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn socks5_http_sends_a_resolved_address_instead_of_the_hostname() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url =
+            url::Url::parse(&format!("socks5://{}", proxy.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).unwrap();
+            request[3]
+        });
+        let source = url::Url::parse("http://localhost:8080/file").unwrap();
+        assert!(request_once(
+            &source,
+            &Default::default(),
+            &AtomicBool::new(false),
+            Some(&proxy_url),
+            None
+        )
+        .is_err());
+        assert!(matches!(worker.join().unwrap(), 1 | 4));
+    }
+
     fn run_download(
         response: &'static [u8],
         existing: Option<&[u8]>,
@@ -1229,7 +1722,7 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let (sender, _) = mpsc::channel();
         let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
-        let result = download(
+        let first = download(
             &url,
             directory.clone(),
             &reqwest::header::HeaderMap::new(),
@@ -1237,6 +1730,8 @@ mod tests {
             &AtomicBool::new(false),
             &(Mutex::new(false), Condvar::new()),
         );
+        assert!(direct::Failure::new(first.unwrap_err().as_ref(), false).retryable);
+        let result = retry_saved(&directory, &sender);
         server.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
@@ -1254,6 +1749,7 @@ mod tests {
             for response in [
                 b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"old\"\r\nConnection: close\r\n\r\nhello".as_slice(),
                 b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"new\"\r\nConnection: close\r\n\r\nworld".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"new\"\r\nConnection: close\r\n\r\nnewcontent".as_slice(),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0; 2048];
@@ -1277,14 +1773,80 @@ mod tests {
             &AtomicBool::new(false),
             &(Mutex::new(false), Condvar::new()),
         );
-        server.join().unwrap();
         assert!(result.is_err());
         assert!(!directory.join("file.txt").exists());
         assert_eq!(
             std::fs::read(partial(&directory).unwrap()).unwrap(),
             b"hello"
         );
+        let path = retry_saved(&directory, &sender).unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"newcontent");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn resumes_with_last_modified_only_when_it_matches() {
+        for matches in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut first, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                first.read(&mut request).unwrap();
+                first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nhello").unwrap();
+                drop(first);
+                let (mut second, _) = listener.accept().unwrap();
+                let count = second.read(&mut request).unwrap();
+                let text = String::from_utf8_lossy(&request[..count]).to_lowercase();
+                assert!(text.contains("range: bytes=5-9"));
+                assert!(text.contains("if-range: wed, 21 oct 2015 07:28:00 gmt"));
+                let date = if matches {
+                    "Wed, 21 Oct 2015 07:28:00 GMT"
+                } else {
+                    "Thu, 22 Oct 2015 07:28:00 GMT"
+                };
+                write!(second, "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nLast-Modified: {date}\r\nConnection: close\r\n\r\nworld").unwrap();
+                if !matches {
+                    let (mut third, _) = listener.accept().unwrap();
+                    third.read(&mut request).unwrap();
+                    third.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nLast-Modified: Thu, 22 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nnewcontent").unwrap();
+                }
+            });
+            let directory = std::env::temp_dir().join(format!(
+                "shelter-test-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let (sender, _) = mpsc::channel();
+            let url = url::Url::parse(&format!("http://{address}/file.txt")).unwrap();
+            let result = download(
+                &url,
+                directory.clone(),
+                &reqwest::header::HeaderMap::new(),
+                &sender,
+                &AtomicBool::new(false),
+                &(Mutex::new(false), Condvar::new()),
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read(partial(&directory).unwrap()).unwrap(),
+                b"hello"
+            );
+            let result = retry_saved(&directory, &sender);
+            server.join().unwrap();
+            if matches {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    std::fs::read(directory.join("file.txt")).unwrap(),
+                    b"helloworld"
+                );
+            } else {
+                assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"newcontent");
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]
@@ -1333,6 +1895,79 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn retries_transient_http_statuses() {
+        for code in 400..600 {
+            let expected = matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504);
+            assert_eq!(
+                retryable_http_status(reqwest::StatusCode::from_u16(code).unwrap()),
+                expected,
+                "HTTP {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_interrupts_the_request_retry_delay() {
+        let cancelled = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancelled.store(true, Ordering::Relaxed);
+            });
+            let start = std::time::Instant::now();
+            assert!(wait_for_request_retry(&cancelled, Duration::from_secs(3)).is_err());
+            assert!(start.elapsed() < Duration::from_secs(2));
+        });
+    }
+
+    #[test]
+    fn retries_a_request_timeout_response() {
+        let (url, server) = serve(vec![
+            (
+                "get /file.txt",
+                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "get /file.txt",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            ),
+        ]);
+        let response = request_with_retry(
+            &url,
+            &reqwest::header::HeaderMap::new(),
+            &AtomicBool::new(false),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(response.text().unwrap(), "hello");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn direct_download_returns_transient_failure_to_the_queue_without_retrying() {
+        let (url, server) = serve(vec![(
+            "get /file.txt",
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )]);
+        let directory = fixture_directory();
+        let (updates, _) = mpsc::channel();
+        let error = download(
+            &url,
+            directory.clone(),
+            &reqwest::header::HeaderMap::new(),
+            &updates,
+            &AtomicBool::new(false),
+            &(Mutex::new(false), Condvar::new()),
+        )
+        .unwrap_err();
+        assert!(direct::Failure::new(error.as_ref(), false).retryable);
+        server.join().unwrap();
+        assert!(!directory.join("file.txt").exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

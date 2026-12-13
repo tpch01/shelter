@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use url::Url;
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub proxy: String,
@@ -19,6 +19,22 @@ pub struct Settings {
     pub blocklist: PathBuf,
     pub watch: PathBuf,
     pub omit_history_sources: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            proxy: String::new(),
+            torrent_interface: String::new(),
+            torrent_vpn: None,
+            torrent_uploads: true,
+            torrent_upload_kib: 0,
+            torrent_port: 0,
+            blocklist: PathBuf::new(),
+            watch: PathBuf::new(),
+            omit_history_sources: false,
+        }
+    }
 }
 
 impl Settings {
@@ -73,14 +89,14 @@ impl Settings {
             return Ok(None);
         }
         let invalid = || {
-            io::Error::other("Enter an HTTP proxy address without credentials, for example http://127.0.0.1:3128")
+            io::Error::other("Enter an HTTP or SOCKS5 proxy address without credentials, for example socks5://127.0.0.1:1080")
         };
         let url = Url::parse(&self.proxy).map_err(|_| invalid())?;
-        if url.scheme() != "http"
+        if !matches!(url.scheme(), "http" | "socks5")
             || url.host().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
-            || url.path() != "/"
+            || !matches!(url.path(), "" | "/")
             || url.query().is_some()
             || url.fragment().is_some()
         {
@@ -174,6 +190,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enables_uploads_by_default_but_preserves_explicit_preferences() {
+        assert!(Settings::default().torrent_uploads);
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.torrent_uploads);
+        let saved: Settings = serde_json::from_str(r#"{"torrent_uploads":false}"#).unwrap();
+        assert!(!saved.torrent_uploads);
+    }
+
+    #[test]
     fn an_unavailable_interface_never_falls_back_to_the_default_route() {
         assert!(interface_addresses("shelter-test-missing").is_err());
         #[cfg(target_os = "linux")]
@@ -192,7 +217,13 @@ mod tests {
             ..Default::default()
         };
         assert!(settings.proxy_url().unwrap().is_some());
-        for value in ["http://user:secret@example.test", "http://example.test/a"] {
+        settings.proxy = "socks5://127.0.0.1:1080".into();
+        assert!(settings.proxy_url().unwrap().is_some());
+        for value in [
+            "http://user:secret@example.test",
+            "http://example.test/a",
+            "socks5://user:secret@example.test:1080",
+        ] {
             settings.proxy = value.into();
             assert!(settings.proxy_url().is_err());
         }

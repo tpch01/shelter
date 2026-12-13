@@ -227,7 +227,9 @@ impl Daemon {
         }
         if let Some(proxy) = &policy.proxy {
             command.arg(format!("--bt-proxy={proxy}"));
-            command.arg(format!("--all-proxy={proxy}"));
+            if proxy.scheme() == "http" {
+                command.arg(format!("--all-proxy={proxy}"));
+            }
         }
         if !policy.blocklist.as_os_str().is_empty() {
             let rules = network::read_blocklist(&policy.blocklist)?;
@@ -325,7 +327,7 @@ impl Daemon {
             {
                 if let Some(profile) = &self.vpn {
                     if self.vpn_checked.get().elapsed() >= Duration::from_secs(1) {
-                        crate::vpn::check_active(profile)?;
+                        crate::vpn::check_device(profile, name)?;
                         self.vpn_checked.set(Instant::now());
                     }
                 }
@@ -388,13 +390,27 @@ pub fn load_source_metadata(
         Some(load_local_metadata(&path)?)
     } else if matches!(source.scheme(), "http" | "https") {
         policy.check_vpn()?;
-        Some(encode_metadata(request_with_retry(
+        let binding = policy
+            .interface
+            .as_deref()
+            .map(|name| network::interface_addresses(name).map(|addresses| (name, addresses)))
+            .transpose()?;
+        let metadata = encode_metadata(request_with_retry(
             source,
             &Default::default(),
             cancelled,
             policy.proxy.as_ref(),
             policy.interface.as_deref(),
-        )?)?)
+        )?)?;
+        if let Some((name, expected)) = binding {
+            if network::interface_addresses(name)? != expected {
+                return Err(
+                    "Torrent metadata discarded because the network interface changed".into(),
+                );
+            }
+            policy.check_vpn()?;
+        }
+        Some(metadata)
     } else if is_magnet(source) {
         None
     } else {
@@ -712,6 +728,163 @@ fn indexes(selection: &Selection) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_upload_preference_is_applied_to_the_torrent_policy() {
+        let settings = crate::network::Settings::default();
+        assert!(Policy::from_settings(&settings, None).uploads);
+        let saved: crate::network::Settings =
+            serde_json::from_str(r#"{"torrent_uploads":false}"#).unwrap();
+        assert!(!Policy::from_settings(&saved, None).uploads);
+    }
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn starts_torrent_engine_with_socks5_proxy() {
+        let root =
+            std::env::temp_dir().join(format!("shelter-socks-{}", gtk::glib::uuid_string_random()));
+        let policy = Policy {
+            proxy: Some(Url::parse("socks5://127.0.0.1:1080").unwrap()),
+            ..Policy::default()
+        };
+        let daemon = Daemon::start(&root, &policy, false, false, 0, &|| Ok(())).unwrap();
+        let options = daemon.call("aria2.getGlobalOption", vec![]).unwrap();
+        assert_eq!(options["bt-proxy"], "socks5://127.0.0.1:1080");
+        drop(daemon);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn routes_tracker_and_web_seed_hostnames_through_socks5() {
+        use std::io::{BufRead, BufReader};
+        let root = std::env::temp_dir().join(format!(
+            "shelter-socks-hosts-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        private_directory(&root).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy_url =
+            Url::parse(&format!("socks5://{}", listener.local_addr().unwrap())).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop_proxy = stop.clone();
+        let observed = seen.clone();
+        let proxy = std::thread::spawn(move || {
+            while !stop_proxy.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let observed = observed.clone();
+                        std::thread::spawn(move || -> io::Result<()> {
+                            client.set_nonblocking(false)?;
+                            client.set_read_timeout(Some(Duration::from_secs(3)))?;
+                            let mut greeting = [0; 2];
+                            client.read_exact(&mut greeting)?;
+                            let mut methods = vec![0; greeting[1] as usize];
+                            client.read_exact(&mut methods)?;
+                            if greeting[0] != 5 || !methods.contains(&0) {
+                                return Err(io::Error::other("Unsupported greeting"));
+                            }
+                            client.write_all(&[5, 0])?;
+                            let mut request = [0; 4];
+                            client.read_exact(&mut request)?;
+                            if request != [5, 1, 0, 3] {
+                                return Err(io::Error::other("Expected a SOCKS hostname CONNECT"));
+                            }
+                            let mut length = [0];
+                            client.read_exact(&mut length)?;
+                            let mut hostname = vec![0; usize::from(length[0])];
+                            client.read_exact(&mut hostname)?;
+                            let mut port = [0; 2];
+                            client.read_exact(&mut port)?;
+                            let hostname = String::from_utf8(hostname).map_err(io::Error::other)?;
+                            client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])?;
+                            let mut reader = BufReader::new(client.try_clone()?);
+                            let mut first = String::new();
+                            reader.read_line(&mut first)?;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                                    break;
+                                }
+                            }
+                            let body: &[u8] = if hostname == "tracker.shelter.invalid"
+                                && first.starts_with("GET /announce?")
+                            {
+                                b"d8:intervali1800e5:peers0:e"
+                            } else if hostname == "seed.shelter.invalid"
+                                && first.starts_with("GET /file.bin ")
+                            {
+                                b"proxy web seed fixture"
+                            } else {
+                                return Err(io::Error::other("Unexpected hostname"));
+                            };
+                            observed.lock().unwrap().push(hostname);
+                            write!(client, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+                            client.write_all(body)?;
+                            Ok(())
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("Proxy fixture failed: {error}"),
+                }
+            }
+        });
+        let body = b"proxy web seed fixture";
+        let mut checksum = gtk::glib::Checksum::new(gtk::glib::ChecksumType::Sha1).unwrap();
+        checksum.update(body);
+        let tracker = "http://tracker.shelter.invalid:8080/announce";
+        let seed = "http://seed.shelter.invalid:8080/file.bin";
+        let mut metainfo = format!("d8:announce{}:{tracker}4:infod6:lengthi{}e4:name8:file.bin12:piece lengthi16384e6:pieces20:", tracker.len(), body.len()).into_bytes();
+        metainfo.extend(checksum.digest());
+        metainfo.extend(format!("e8:url-list{}:{seed}e", seed.len()).as_bytes());
+        let torrent_path = root.join("fixture.torrent");
+        fs::write(&torrent_path, &metainfo).unwrap();
+        let source = Url::from_file_path(torrent_path).unwrap();
+        let policy = Policy {
+            proxy: Some(proxy_url),
+            ..Policy::default()
+        };
+        let daemon =
+            Daemon::start(&root.join("engine"), &policy, false, false, 0, &|| Ok(())).unwrap();
+        let gid = daemon
+            .add(
+                &source,
+                Some(&STANDARD.encode(metainfo)),
+                json!({"dir": root.join("payload")}),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(18);
+        while Instant::now() < deadline {
+            let hosts = seen.lock().unwrap();
+            if hosts.iter().any(|h| h == "tracker.shelter.invalid")
+                && hosts.iter().any(|h| h == "seed.shelter.invalid")
+                && daemon.status(&gid).unwrap()["completedLength"] == body.len().to_string()
+            {
+                break;
+            }
+            drop(hosts);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let status = daemon.status(&gid).unwrap();
+        drop(daemon);
+        stop.store(true, Ordering::Relaxed);
+        proxy.join().unwrap();
+        let hosts = seen.lock().unwrap().clone();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            hosts.iter().any(|h| h == "tracker.shelter.invalid"),
+            "Tracker hostname not sent through SOCKS: {hosts:?}; status={status}"
+        );
+        assert!(
+            hosts.iter().any(|h| h == "seed.shelter.invalid"),
+            "Web seed hostname not sent through SOCKS: {hosts:?}; status={status}"
+        );
+        assert_eq!(status["completedLength"], body.len().to_string());
+    }
     use std::io::Write;
     use std::sync::{mpsc, Condvar, Mutex};
 
@@ -723,9 +896,144 @@ mod tests {
             gtk::glib::uuid_string_random()
         ));
         private_directory(&root).unwrap();
-        let result = local_magnet(&root);
+        let result = local_magnet(&root, None, None);
         fs::remove_dir_all(&root).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn downloads_a_magnet_peer_through_socks5() {
+        use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        let root = std::env::temp_dir().join(format!(
+            "shelter-socks-peer-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        private_directory(&root).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy_url =
+            Url::parse(&format!("socks5://{}", listener.local_addr().unwrap())).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop_proxy = stop.clone();
+        let seen = connections.clone();
+        let proxy = std::thread::spawn(move || {
+            while !stop_proxy.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let seen = seen.clone();
+                        std::thread::spawn(move || -> io::Result<()> {
+                            client.set_nonblocking(false)?;
+                            client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                            let mut greeting = [0; 2];
+                            client.read_exact(&mut greeting)?;
+                            let mut methods = vec![0; greeting[1] as usize];
+                            client.read_exact(&mut methods)?;
+                            if greeting[0] != 5 || !methods.contains(&0) {
+                                return Err(io::Error::other("Unsupported SOCKS greeting"));
+                            }
+                            client.write_all(&[5, 0])?;
+                            let mut request = [0; 4];
+                            client.read_exact(&mut request)?;
+                            if request != [5, 1, 0, 1] {
+                                return Err(io::Error::other("Expected a SOCKS IPv4 CONNECT"));
+                            }
+                            let mut target = [0; 6];
+                            client.read_exact(&mut target)?;
+                            if target[..4] != [127, 0, 0, 1] {
+                                return Err(io::Error::other("Expected a local peer"));
+                            }
+                            let port = u16::from_be_bytes([target[4], target[5]]);
+                            let mut peer =
+                                TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+                            client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])?;
+                            seen.fetch_add(1, Ordering::Relaxed);
+                            client.set_read_timeout(None)?;
+                            let mut peer_reader = peer.try_clone()?;
+                            let mut client_writer = client.try_clone()?;
+                            let reverse = std::thread::spawn(move || {
+                                let _ = io::copy(&mut peer_reader, &mut client_writer);
+                                let _ = client_writer.shutdown(Shutdown::Write);
+                            });
+                            let _ = io::copy(&mut client, &mut peer);
+                            let _ = peer.shutdown(Shutdown::Write);
+                            let _ = reverse.join();
+                            Ok(())
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("SOCKS listener failed: {error}"),
+                }
+            }
+        });
+        let result = local_magnet(&root, Some(proxy_url), None);
+        stop.store(true, Ordering::Relaxed);
+        proxy.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+        assert!(
+            connections.load(Ordering::Relaxed) > 0,
+            "The torrent never used the SOCKS proxy"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the patched aria2-next runtime on PATH"]
+    fn rejected_socks5_proxy_does_not_fall_back_to_a_direct_peer() {
+        use std::sync::atomic::AtomicUsize;
+        let root = std::env::temp_dir().join(format!(
+            "shelter-socks-block-{}",
+            gtk::glib::uuid_string_random()
+        ));
+        private_directory(&root).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let proxy_url =
+            Url::parse(&format!("socks5://{}", listener.local_addr().unwrap())).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stop_proxy = stop.clone();
+        let seen = attempts.clone();
+        let proxy = std::thread::spawn(move || {
+            while !stop_proxy.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        client
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut greeting = [0; 2];
+                        if client.read_exact(&mut greeting).is_ok() {
+                            let mut methods = vec![0; greeting[1] as usize];
+                            if client.read_exact(&mut methods).is_ok() {
+                                seen.fetch_add(1, Ordering::Relaxed);
+                                let _ = client.write_all(&[5, 0xff]);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("SOCKS listener failed: {error}"),
+                }
+            }
+        });
+        let result = local_magnet(&root, Some(proxy_url), Some(Duration::from_secs(8)));
+        stop.store(true, Ordering::Relaxed);
+        proxy.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            attempts.load(Ordering::Relaxed) > 0,
+            "The engine never attempted to use the proxy"
+        );
+        assert!(
+            result.is_err(),
+            "The torrent unexpectedly reached the peer directly"
+        );
     }
 
     #[test]
@@ -738,7 +1046,7 @@ mod tests {
         assert!(error.to_string().contains("interfaz"));
     }
 
-    fn local_magnet(root: &Path) -> Result<()> {
+    fn local_magnet(root: &Path, proxy: Option<Url>, cancel_after: Option<Duration>) -> Result<()> {
         let payload = root.join("seed");
         let original = payload.join("magnet-fixture");
         fs::create_dir_all(&original)?;
@@ -801,8 +1109,16 @@ mod tests {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
+        let policy = Policy { proxy, ..policy };
         let source = Url::parse(&format!("magnet:?xt=urn:btih:{hash}&x.pe=127.0.0.1:{port}"))?;
-        let cancelled = AtomicBool::new(false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(delay) = cancel_after {
+            let cancelled = cancelled.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                cancelled.store(true, Ordering::Relaxed);
+            });
+        }
         let preview = preview(&source, &policy, &cancelled)?;
         assert_eq!(preview.title, "magnet-fixture");
         assert_eq!(preview.files.len(), 2);
@@ -835,6 +1151,7 @@ mod tests {
             updates: &updates,
             yield_when_paused: true,
             traffic: None,
+            transfer_traffic: None,
             torrent: Some((&policy, &reannounce)),
             proxy: None,
         };
@@ -935,6 +1252,7 @@ mod tests {
                     updates: &updates,
                     yield_when_paused: true,
                     traffic: None,
+                    transfer_traffic: None,
                     torrent: Some((&policy, &reannounce)),
                     proxy: None,
                 };
